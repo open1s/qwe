@@ -625,7 +625,8 @@ fn extensions(report: &mut Report) {
     // RFC-0043: exact integer/bool values lowered to typed EIR registers.
     // `n: i64` keeps exact integer arithmetic (`/`/`%` truncate), `f64(n)`
     // widens, and a fractional literal stays f64 — all byte-identical across
-    // the interpreter and the JIT.
+    // the interpreter and the JIT. A ratio of two integer *literals* (`1 / 2`)
+    // is an f64, the same reading the `value` token has in a declaration.
     let typed = r#"
         world { gravity = (0,0,0)
             entity e { state = (x = 0.0, y = 0.0, z = 0.0, w = 0.0, v = 0.0, k = 0.0) } }
@@ -644,9 +645,9 @@ fn extensions(report: &mut Report) {
             st.map(|s| {
                 let v = |i: usize| s.values.get(i).copied().unwrap_or(f64::NAN);
                 v(0) == 3.0       // f64(7/2) = 3
-                    && v(1) == 1.0 // 3/2 = 1 (integer division)
+                    && v(1) == 1.0 // 3/2 = 1 (integer division of an i64 value)
                     && v(2) == 3.0 // 3 % 4
-                    && v(3) == 0.0 // 1/2 = 0 (integer division)
+                    && v(3) == 0.5 // 1/2 is a ratio, not integer division
                     && v(4) == 0.5 // fractional literal stays f64
                     && v(5) == 7.0 // exact integer arithmetic
             })
@@ -657,6 +658,36 @@ fn extensions(report: &mut Report) {
     report.record(
         "RFC-0043 typed int/bool values (exact integer arithmetic, cross-backend)",
         if typed_ok { Case::Pass } else { Case::Fail },
+    );
+
+    // One spelling, one meaning: `1 / 60` is a ratio in a rule body, in a `dt`
+    // parameter, and in a `value` declaration. The old rule made it `0` in a
+    // rule and `0.0166…` in a parameter — decided by position, not by the text.
+    let ratio = r#"
+        world { gravity = (0,0,0)
+            params { k = 1 / 60 }
+            entity e { state = (x = 0.0, y = 0.0, z = 0.0) } }
+        systems { update { on=e; dt = 1 / 60
+            x = 1 / 60
+            y = 1.0 / 60.0
+            z = k } }
+    "#;
+    let ratio_ok = run(ratio, 1)
+        .map(|rt| {
+            let st = rt.scene.get(EntityId(1)).and_then(|e| e.state.as_ref());
+            let want = 1.0 / 60.0;
+            st.map(|s| {
+                let v = |i: usize| s.values.get(i).copied().unwrap_or(f64::NAN);
+                v(0) == want && v(1) == want && v(2) == want
+            })
+            .unwrap_or(false)
+                && (rt.scene.sim_time - want).abs() < 1e-12
+                && finite(&rt, 1)
+        })
+        .unwrap_or(false);
+    report.record(
+        "a ratio of two integer literals means one thing in every position",
+        if ratio_ok { Case::Pass } else { Case::Fail },
     );
 
     // RFC-0048: runtime-owned zero-crossing detection. A bouncing mass whose
@@ -807,7 +838,7 @@ fn extensions(report: &mut Report) {
             entity station { state = (busy = 0.0, served = 0.0, util = 0.0) } }
         systems {
             update { on = station; dt = 1.0
-                schedule(1.0, 0.0, 1.0, 1.0)      # one job arrives every step
+                schedule(at(0.0), 0.0, 1.0, 1.0)      # one job arrives every step
                 let job = pop_event()
                 busy = job
                 served = served + job

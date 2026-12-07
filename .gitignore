@@ -1,5 +1,11 @@
 /target/
 /.opencode/
+.opencode/
+.bsh/
+.bos/
+.bsh-run/
+.bsh-spill/
+.bsh*/
 /book/node_modules/
 /book/_book/
 /_probe_out/

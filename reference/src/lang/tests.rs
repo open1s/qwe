@@ -2,6 +2,30 @@
 use super::*;
 use pwe_api::EntityId;
 
+/// Regression: a `funcs` procedure taking `array[N]` parameters parses. The
+/// `array_param` rule's digits are anonymous tokens with no inner pairs, so the
+/// length must be read from the rule's text (detail 55 otherwise).
+#[test]
+fn proc_with_array_params_parses() {
+    clear_diagnostics();
+    let src = r#"
+        world { gravity=(0,0,0)
+            entity e { state = (t = 0.0) array 4 a { 1.0, 2.0, 3.0, 4.0 } array 4 b } }
+        funcs { scale_out(y: array[4], x: array[4], k) {
+            for i in 0..len(y) { y[i] = x[i] * k } } }
+    "#;
+    let prog = parse(src).unwrap_or_else(|e| {
+        panic!("array-parameter proc must parse: {}\n{}", e.detail, diagnose(src, &e));
+    });
+    let f = prog
+        .funcs
+        .iter()
+        .find(|f| f.name == "scale_out")
+        .expect("scale_out must be declared");
+    assert_eq!(f.params, vec!["y", "x", "k"], "params = {:?}", f.params);
+    assert_eq!(f.array_params, vec![Some(4), Some(4), None], "array lens = {:?}", f.array_params);
+}
+
 /// Regression: a `#` comment inside an `update` block must not swallow the
 /// preceding scalar parameter's value (`dt = 0.0005\n # note`).
 #[test]
@@ -1275,12 +1299,12 @@ fn function_return_with_loop() {
             world { gravity = (0,0,0) entity n { state = (s0=2.0, s1=1.0, 0,0,0,0,1.0,0) } }
             funcs {
                 newton(x) {
-                    let g = s0
+                    let g = x
                     repeat 8 { let g = (g + x / g) * 0.5 }
                     return g
                 }
                 newtonb(x) {
-                    let g = s0
+                    let g = x
                     repeat 100 {
                         let g = (g + x / g) * 0.5
                         break if (abs(g * g - x) < 1e-12)
@@ -1308,7 +1332,7 @@ fn function_return_with_loop() {
 #[test]
 fn function_body_requires_return() {
     let src = "world { gravity=(0,0,0) entity a { state=(0,0,0,0,0,0,1,0); color=0x112233 } } \
-                   funcs { f(a) { let d = s0 * 2.0 } } \
+                   funcs { f(a) { let d = a * 2.0 } } \
                    systems { update { on = a; dt = 1.0 s0 = s0 + dt*(  f(1.0) ) } }";
     match LangRuntime::compile(src) {
         Ok(_) => panic!("statement body without return should be rejected"),
@@ -1317,9 +1341,96 @@ fn function_body_requires_return() {
     }
     // Bare-expression bodies still work.
     let src2 = "world { gravity=(0,0,0) entity a { state=(0,0,0,0,0,0,1,0); color=0x112233 } } \
-                    funcs { f(a) { s0 * 2.0 } } \
+                    funcs { f(a) { a * 2.0 } } \
                     systems { update { on = a; dt = 1.0 s0 = s0 + dt*(  f(1.0) ) } }";
     LangRuntime::compile(src2).unwrap();
+}
+
+/// A function body that is a single call is the documented "bare scalar
+/// expression" form: `func_stmts` captures the call before `expr` can (a call is
+/// also a statement), so the parser must recover it as the return value rather
+/// than rejecting the body (detail 55).
+#[test]
+fn function_body_that_is_one_call_returns_its_value() {
+    let src = "world { gravity=(0,0,0) entity a { state=(x = 0.0) } } \
+               funcs { f(a) { max(a, 2.0) } } \
+               systems { update { on = a; dt = 1.0 x = f(1.0) } }";
+    let mut rt = LangRuntime::compile(src).unwrap();
+    rt.step_cross_n(1).unwrap();
+    let x = rt
+        .scene
+        .get(EntityId(1))
+        .and_then(|e| e.state.as_ref())
+        .unwrap()
+        .values[0];
+    assert_eq!(
+        x, 2.0,
+        "a lone-call body must return the call's value, got {x}"
+    );
+}
+
+/// A bare expression that *starts* with a call must not be captured as a
+/// statement: `{ f(x) + 1.0 }` is one expression, not `f(x)` followed by junk.
+#[test]
+fn function_body_call_led_expression_parses() {
+    let src = "world { gravity=(0,0,0) entity a { state=(x = 0.0) } } \
+               funcs { f(a) { max(a, 2.0) + min(a, 5.0) } } \
+               systems { update { on = a; dt = 1.0 x = f(3.0) } }";
+    let mut rt = LangRuntime::compile(src).unwrap();
+    rt.step_cross_n(1).unwrap();
+    let x = rt
+        .scene
+        .get(EntityId(1))
+        .and_then(|e| e.state.as_ref())
+        .unwrap()
+        .values[0];
+    assert_eq!(x, 6.0, "max(3,2) + min(3,5) = 6, got {x}");
+}
+
+/// A body that is only `return expr` (no preceding statement) is a statement
+/// body, not a parse error.
+#[test]
+fn function_body_return_only_parses() {
+    let src = "world { gravity=(0,0,0) entity a { state=(x = 0.0) } } \
+               funcs { f(a) { return a * 3.0 } } \
+               systems { update { on = a; dt = 1.0 x = f(2.0) } }";
+    let mut rt = LangRuntime::compile(src).unwrap();
+    rt.step_cross_n(1).unwrap();
+    let x = rt
+        .scene
+        .get(EntityId(1))
+        .and_then(|e| e.state.as_ref())
+        .unwrap()
+        .values[0];
+    assert_eq!(x, 6.0, "got {x}");
+}
+
+/// `sN` inside a `funcs` body is the documented alias for parameter N, so an
+/// in-range read is accepted; one past the last parameter names no argument and
+/// would silently read register 0, so it is rejected (detail 111).
+#[test]
+fn function_body_slot_alias_is_range_checked() {
+    // In range: `s0`/`s1` alias the two parameters.
+    let ok = "world { gravity=(0,0,0) entity a { state=(x = 0.0) } } \
+              funcs { f(a, b) { if(s0 < s1, s0, s1) } } \
+              systems { update { on = a; dt = 1.0 x = f(2.0, 3.0) } }";
+    let mut rt = LangRuntime::compile(ok).unwrap();
+    rt.step_cross_n(1).unwrap();
+    let x = rt
+        .scene
+        .get(EntityId(1))
+        .and_then(|e| e.state.as_ref())
+        .unwrap()
+        .values[0];
+    assert_eq!(x, 2.0, "in-range `sN` must alias the parameter, got {x}");
+    // Out of range: `s2` names no third parameter.
+    let bad = "world { gravity=(0,0,0) entity a { state=(x = 0.0) } } \
+               funcs { f(a, b) { s2 } } \
+               systems { update { on = a; dt = 1.0 x = f(2.0, 3.0) } }";
+    match LangRuntime::compile(bad) {
+        Ok(_) => panic!("an out-of-range `sN` must be rejected"),
+        Err(e) => assert_eq!(e.detail, 111, "detail = {}", e.detail),
+    }
 }
 
 /// An invariant over a truthy expression holds across steps.
@@ -3899,6 +4010,56 @@ fn func_signature_units_are_checked() {
     }
 }
 
+/// One spelling, one meaning: `1 / 60` is a ratio (`0.0166…`) in a rule body,
+/// in a `dt` parameter, and in a `value` declaration. Before this rule the same
+/// two tokens read as `0` inside a rule and `0.0166…` in a parameter — the
+/// meaning was decided by position, not by the source text.
+#[test]
+fn a_ratio_of_two_integer_literals_means_one_thing_everywhere() {
+    let src = r#"
+        world { gravity=(0,0,0)
+            params { k = 1 / 60 }
+            entity e { state = (x = 0.0, y = 0.0, z = 0.0) } }
+        systems { update { on = e; dt = 1 / 60
+            x = 1 / 60
+            y = 1.0 / 60.0
+            z = k
+        } }
+    "#;
+    let mut rt = LangRuntime::compile(src).unwrap();
+    rt.step_cross_n(1).unwrap();
+    let st = rt.scene.get(EntityId(1)).unwrap().state.as_ref().unwrap();
+    let ratio = 1.0 / 60.0;
+    assert_eq!(st.values[0], ratio, "a rule body reads 1/60 as a ratio");
+    assert_eq!(st.values[1], ratio, "the fractional spelling agrees");
+    assert_eq!(st.values[2], ratio, "a `params` value reads 1/60 as a ratio");
+    assert_eq!(
+        rt.scene.sim_time, ratio,
+        "the `dt` parameter reads 1/60 as a ratio"
+    );
+}
+
+/// Integer division survives for integer-typed *values*, where the intent is
+/// declared (`let n: i64`) rather than inferred from two bare literals.
+#[test]
+fn integer_division_survives_for_integer_typed_values() {
+    let src = r#"
+        world { gravity=(0,0,0) entity e { state = (x = 0.0, y = 0.0, z = 0.0) } }
+        systems { update { on = e; dt = 1.0
+            let n: i64 = 7
+            x = n / 2 + 0.0
+            y = n % 4 + 0.0
+            z = i64(7.0 / 2.0) + 0.0
+        } }
+    "#;
+    let mut rt = LangRuntime::compile(src).unwrap();
+    rt.step_cross_n(1).unwrap();
+    let st = rt.scene.get(EntityId(1)).unwrap().state.as_ref().unwrap();
+    assert_eq!(st.values[0], 3.0, "n / 2 stays integer for an i64 local");
+    assert_eq!(st.values[1], 3.0, "n % 4 stays integer");
+    assert_eq!(st.values[2], 3.0, "i64(a / b) is the explicit integer division");
+}
+
 #[test]
 fn int_let_uses_integer_semantics() {
     let src = r#"
@@ -3920,7 +4081,9 @@ fn int_let_uses_integer_semantics() {
 #[test]
 fn rfc_0043_integer_and_fractional_literals_mix() {
     // RFC-0043: `Int op Int` stays exact; a fractional literal (or a float
-    // state read) widens the whole expression to f64. Exercised cross-backend
+    // state read) widens the whole expression to f64. The one exception is a
+    // ratio of two integer *literals* (`1 / 2`), which is an f64 — the same
+    // reading the `value` token has in a declaration. Exercised cross-backend
     // (interpreter ≡ native JIT) with a non-trivial f64 boundary in between.
     let src = r#"
         world { gravity=(0,0,0) entity e { state=(a = 0.0, b = 0.0, c = 0.0, d = 0.0, e = 0.0) } }
@@ -3937,7 +4100,7 @@ fn rfc_0043_integer_and_fractional_literals_mix() {
     rt.step_cross_n(1).unwrap();
     let st = rt.scene.get(EntityId(1)).unwrap().state.as_ref().unwrap();
     assert_eq!(st.values[0], 3.0, "f64(7/2)");
-    assert_eq!(st.values[1], 0.0, "1/2 is integer division");
+    assert_eq!(st.values[1], 0.5, "1/2 is a ratio, not integer division");
     assert_eq!(st.values[2], 0.5, "1.0/2.0 stays fractional");
     assert_eq!(st.values[3], 7.0, "exact integer arithmetic");
     assert_eq!(
@@ -4037,13 +4200,15 @@ fn reviewed_bugs_0018_0019_0022_0023_0024_0027_0028() {
     );
     // #28 bool alias accepted.
     assert_eq!(
-        detail("world { gravity=(0,0,0) entity e { state=(x=1.0) } } systems { update { on=e; dt=1.0 let f: bool = x > 0.0  let b: bool = f  x = x } }"),
+        detail("world { gravity=(0,0,0) entity e { state=(x=1.0) } } systems { update { on=e; dt=1.0 let f: bool = x > 0.0  let b: bool = f; x = x } }"),
         0
     );
-    // #18 dt-slot collision is a warning, not an error (compiles).
+    // #18 dt-slot collision is a hard error (detail 94): in `update`/`rk4` any
+    // `dt = …` line sets the timestep parameter, so a slot named `dt` could
+    // never be written by such a system — the collision is rejected outright.
     assert_eq!(
         detail("world { gravity=(0,0,0) entity e { state=(dt=0.0, x=0.0) } } systems { update { on=e; dt=1.0 x = x + 1.0 } }"),
-        0
+        94
     );
 }
 
@@ -5710,3 +5875,121 @@ systems { rk4 { on = e; dt = 1.0 for j in 0..2 { v[j] = v[j] + 1.0 } } }",
         Err(e) => assert_eq!(e.detail, 73, "detail = {}", e.detail),
     }
 }
+
+/// RFC-0047 step-5: an array-parameter procedure (y: array[4]) is inlined at
+/// a statement-position call site and writes the caller's array element-wise;
+/// the scalar parameter is bound as a plain let.
+#[test]
+fn procedure_writes_caller_array() {
+    let src = r#"
+        world { gravity=(0,0,0)
+            entity e { state = (t = 0.0)
+                array 4 a { 1.0, 2.0, 3.0, 4.0 }
+                array 4 b } }
+        funcs { scale_out(y: array[4], x: array[4], k) {
+            for i in 0..len(y) { y[i] = x[i] * k } } }
+        systems { update { on = e; dt = 1.0
+            scale_out(b, a, 2.0)
+        } }
+    "#;
+    let mut rt = LangRuntime::compile(src).unwrap();
+    rt.step_cross().unwrap();
+    let st = rt.scene.get(EntityId(1)).unwrap().state.as_ref().unwrap();
+    // slots: t, a.0..a.3, b.0..b.3
+    assert_eq!(&st.values[5..9], &[2.0, 4.0, 6.0, 8.0], "{:?}", st.values);
+}
+
+/// A matrix-vector product written as an inlined procedure: y[i] += ... 
+/// accumulates through nested loops and sees earlier writes in the same step
+/// (dt = 1.0, so += integrates exactly once).
+#[test]
+fn procedure_accumulates_matvec() {
+    let src = r#"
+        world { gravity=(0,0,0)
+            entity e { state = (t = 0.0)
+                array 4 a { 1.0, 2.0, 3.0, 4.0 }
+                array 2 x { 5.0, 6.0 }
+                array 2 y } }
+        funcs { matvec(y: array[2], a: array[4], x: array[2]) {
+            for i in 0..len(y) { y[i] = 0.0 }
+            for i in 0..len(y) {
+                for j in 0..len(x) { y[i] += a[i * 2 + j] * x[j] }
+            } } }
+        systems { update { on = e; dt = 1.0
+            matvec(y, a, x)
+        } }
+    "#;
+    let mut rt = LangRuntime::compile(src).unwrap();
+    rt.step_cross().unwrap();
+    let st = rt.scene.get(EntityId(1)).unwrap().state.as_ref().unwrap();
+    // slots: t, a.0..a.3, x.0..x.1, y.0..y.1
+    assert_eq!(&st.values[7..9], &[17.0, 39.0], "{:?}", st.values);
+}
+
+/// A procedure call may sit inside an enclosing for loop body; the scalar
+/// argument is the loop-local index, so the last iteration wins.
+#[test]
+fn procedure_call_inside_loop_uses_loop_local() {
+    let src = r#"
+        world { gravity=(0,0,0)
+            entity e { state = (t = 0.0) array 2 b } }
+        funcs { fill(y: array[2], k) {
+            for i in 0..len(y) { y[i] = k } } }
+        systems { update { on = e; dt = 1.0
+            for r in 0..3 { fill(b, r) }
+        } }
+    "#;
+    let mut rt = LangRuntime::compile(src).unwrap();
+    rt.step_cross().unwrap();
+    let st = rt.scene.get(EntityId(1)).unwrap().state.as_ref().unwrap();
+    assert_eq!(&st.values[1..3], &[2.0, 2.0], "{:?}", st.values);
+}
+
+/// An array argument whose length does not match the declared array[N]
+/// parameter is a compile error (detail 59).
+#[test]
+fn procedure_length_mismatch_is_rejected() {
+    let src = r#"
+        world { gravity=(0,0,0)
+            entity e { state = (t = 0.0) array 2 b } }
+        funcs { f(y: array[4]) { for i in 0..len(y) { y[i] = 1.0 } } }
+        systems { update { on = e; dt = 1.0 f(b) } }
+    "#;
+    match LangRuntime::compile(src) {
+        Ok(_) => panic!("length-2 array must not satisfy array[4]"),
+        Err(e) => assert_eq!(e.detail, 59, "detail = {}", e.detail),
+    }
+}
+
+/// Procedures are inlined, so they must not recurse; a direct self-call is a
+/// compile error (detail 59).
+#[test]
+fn procedure_recursion_is_rejected() {
+    let src = r#"
+        world { gravity=(0,0,0)
+            entity e { state = (t = 0.0) array 2 b } }
+        funcs { f(y: array[2]) { f(y) } }
+        systems { update { on = e; dt = 1.0 f(b) } }
+    "#;
+    match LangRuntime::compile(src) {
+        Ok(_) => panic!("a recursive procedure must be rejected"),
+        Err(e) => assert_eq!(e.detail, 59, "detail = {}", e.detail),
+    }
+}
+
+/// A procedure may only be called as a statement; using it in expression
+/// position is a compile error (detail 59).
+#[test]
+fn procedure_in_expression_position_is_rejected() {
+    let src = r#"
+        world { gravity=(0,0,0)
+            entity e { state = (t = 0.0) array 2 b } }
+        funcs { f(y: array[2]) { for i in 0..len(y) { y[i] = 1.0 } } }
+        systems { update { on = e; dt = 1.0 let z = f(b) } }
+    "#;
+    match LangRuntime::compile(src) {
+        Ok(_) => panic!("a procedure in expression position must be rejected"),
+        Err(e) => assert_eq!(e.detail, 59, "detail = {}", e.detail),
+    }
+}
+

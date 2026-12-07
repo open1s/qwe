@@ -296,7 +296,7 @@ pub fn build_systems(
                 out.push(Box::new(chan));
             }
             "update" => {
-                warn_state_param_collisions(s, state_names_by_id, entity_ids);
+                check_state_param_collisions(s, state_names_by_id, entity_ids)?;
                 let mut rules = Vec::new();
                 for (key, text) in &s.update {
                     // Keep the raw LHS (`sN` or a named slot); it is resolved to a
@@ -541,7 +541,7 @@ side-effecting `let`/call"
                 }));
             }
             "rk4" => {
-                warn_state_param_collisions(s, state_names_by_id, entity_ids);
+                check_state_param_collisions(s, state_names_by_id, entity_ids)?;
                 let mut rules = Vec::new();
                 for (key, text) in &s.update {
                     if let Some(idx) = numeric_slot(key) {
@@ -1226,7 +1226,7 @@ the engine has no rotational state (RFC-0039)"
                 // Exact stochastic simulation (Gillespie SSA): each tagged
                 // entity carries integer species counts in its state slots, and
                 // every `channel` is one reaction with a propensity `a_k`.
-                warn_state_param_collisions(s, state_names_by_id, entity_ids);
+                check_state_param_collisions(s, state_names_by_id, entity_ids)?;
                 let dt = param(&s.params, "dt", s.byte_offset, &s.kind)?;
                 if !dt.is_finite() || dt <= 0.0 {
                     return Err(error_at(
@@ -2973,6 +2973,7 @@ fn collect_stmt_names(stmts: &[UpdateStmt], out: &mut std::collections::BTreeSet
             UpdateStmt::Repeat(_, body) => collect_stmt_names(body, out),
             UpdateStmt::If(..)
             | UpdateStmt::ArrAssign { .. }
+            | UpdateStmt::Call { .. }
             | UpdateStmt::Break(_)
             | UpdateStmt::Continue(_) => {}
         }
@@ -3075,14 +3076,19 @@ fn strict_names(
     }
 }
 
-fn warn_state_param_collisions(
+/// Rejects a state slot whose name is also one of the system kind's numeric
+/// parameter names. `dt = 5.0` would then configure the system instead of
+/// writing the slot named `dt` — the *statement's meaning* would depend on a
+/// name list the reader cannot see, so it is an error (detail 94), not a
+/// warning. Rename the slot (or the parameter) to disambiguate.
+fn check_state_param_collisions(
     s: &SystemDecl,
     state_names_by_id: &std::collections::BTreeMap<u128, std::collections::BTreeMap<String, usize>>,
     entity_ids: &std::collections::BTreeMap<String, u128>,
-) {
+) -> Result<()> {
     let keys = numeric_param_keys(&s.kind);
     if keys.is_empty() {
-        return;
+        return Ok(());
     }
     let mut names: std::collections::BTreeSet<&str> = Default::default();
     for id in entity_ids.values() {
@@ -3094,17 +3100,19 @@ fn warn_state_param_collisions(
     }
     for k in keys {
         if names.contains(k) {
-            push_diag(
+            return Err(error_at(
+                Status::Invalid,
                 94,
-                0,
+                s.byte_offset,
                 format!(
-                    "state slot `{k}` collides with the `{}` parameter name; `{k} = …` in `{}` \
-sets the parameter, not the slot",
+                    "state slot `{k}` collides with the `{}` parameter name; `{k} = …` in \
+`{}` sets the parameter, not the slot — rename one of them",
                     s.kind, s.kind
                 ),
-            );
+            ));
         }
     }
+    Ok(())
 }
 
 /// Parses an RFC-0044 array LHS `name[i]` (e.g. `samples[j]`) into the array
@@ -3328,6 +3336,14 @@ fn check_call_arities(parsed: &ParsedProgram) -> Result<()> {
     for f in &parsed.funcs {
         arity.insert(f.name.clone(), f.params.len());
     }
+    // RFC-0047 step 5: array procedures are only valid in statement position;
+    // any proc call that survives expansion is an expression-position use.
+    let procs: std::collections::BTreeSet<String> = parsed
+        .funcs
+        .iter()
+        .filter(|f| is_procedure(f))
+        .map(|f| f.name.clone())
+        .collect();
     /// Resolve `name` within `ns`: try `ns.name` first, then the bare name.
     fn lookup(
         arity: &std::collections::BTreeMap<String, usize>,
@@ -3341,9 +3357,31 @@ fn check_call_arities(parsed: &ParsedProgram) -> Result<()> {
         }
         arity.get(name).copied()
     }
-    fn check(e: &Expr, arity: &std::collections::BTreeMap<String, usize>, ns: &str) -> Result<()> {
+    fn check(
+        e: &Expr,
+        arity: &std::collections::BTreeMap<String, usize>,
+        procs: &std::collections::BTreeSet<String>,
+        ns: &str,
+    ) -> Result<()> {
         match e {
             Expr::Call(name, args) => {
+                // Resolve exactly like lookup: qualified name first, then bare.
+                let resolved_proc =
+                    if !ns.is_empty() && arity.contains_key(&format!("{ns}.{name}")) {
+                        procs.contains(&format!("{ns}.{name}"))
+                    } else {
+                        procs.contains(*name)
+                    };
+                if resolved_proc {
+                    return Err(error_at(
+                        Status::Invalid,
+                        59,
+                        0,
+                        format!(
+                            "[{name}] is an array procedure and can only be called as a statement"
+                        ),
+                    ));
+                }
                 if let Some(n) = lookup(arity, ns, name) {
                     if args.len() != n {
                         return Err(error_at(
@@ -3394,11 +3432,11 @@ fn check_call_arities(parsed: &ParsedProgram) -> Result<()> {
                     ));
                 }
                 for a in args {
-                    check(a, arity, ns)?;
+                    check(a, arity, procs, ns)?;
                 }
                 Ok(())
             }
-            Expr::SlotDyn(a) | Expr::Neg(a) | Expr::Not(a) => check(a, arity, ns),
+            Expr::SlotDyn(a) | Expr::Neg(a) | Expr::Not(a) => check(a, arity, procs, ns),
             Expr::Add(a, b)
             | Expr::Sub(a, b)
             | Expr::Mul(a, b)
@@ -3407,8 +3445,8 @@ fn check_call_arities(parsed: &ParsedProgram) -> Result<()> {
             | Expr::Cmp(_, a, b)
             | Expr::And(a, b)
             | Expr::Or(a, b) => {
-                check(a, arity, ns)?;
-                check(b, arity, ns)
+                check(a, arity, procs, ns)?;
+                check(b, arity, procs, ns)
             }
             _ => Ok(()),
         }
@@ -3416,27 +3454,28 @@ fn check_call_arities(parsed: &ParsedProgram) -> Result<()> {
     fn check_lets(
         stmts: &[LetStmt],
         arity: &std::collections::BTreeMap<String, usize>,
+        procs: &std::collections::BTreeSet<String>,
         ns: &str,
     ) -> Result<()> {
         for s in stmts {
             match s {
-                LetStmt::Let(_, e) => check(e, arity, ns)?,
-                LetStmt::LetInt(_, e) => check(e, arity, ns)?,
+                LetStmt::Let(_, e) => check(e, arity, procs, ns)?,
+                LetStmt::LetInt(_, e) => check(e, arity, procs, ns)?,
                 LetStmt::ArrAssign { idx, value, .. } => {
-                    check(idx, arity, ns)?;
-                    check(value, arity, ns)?;
+                    check(idx, arity, procs, ns)?;
+                    check(value, arity, procs, ns)?;
                 }
                 LetStmt::If(c, t, e) => {
-                    check(c, arity, ns)?;
-                    check(t, arity, ns)?;
+                    check(c, arity, procs, ns)?;
+                    check(t, arity, procs, ns)?;
                     if let Some(e) = e {
-                        check(e, arity, ns)?;
+                        check(e, arity, procs, ns)?;
                     }
                 }
-                LetStmt::Repeat(_, b) | LetStmt::For(_, _, _, b) => check_lets(b, arity, ns)?,
+                LetStmt::Repeat(_, b) | LetStmt::For(_, _, _, b) => check_lets(b, arity, procs, ns)?,
                 LetStmt::Break(c) | LetStmt::Continue(c) => {
                     if let Some(e) = c {
-                        check(e, arity, ns)?;
+                        check(e, arity, procs, ns)?;
                     }
                 }
             }
@@ -3446,21 +3485,27 @@ fn check_call_arities(parsed: &ParsedProgram) -> Result<()> {
     for sys in &parsed.systems {
         let ns = sys.namespace.as_str();
         let lets = to_let_stmts(&sys.update_stmts, sys.byte_offset)?;
-        check_lets(&lets, &arity, ns)?;
+        check_lets(&lets, &arity, &procs, ns)?;
         for text in sys.update.values().chain(sys.assigns.values()) {
-            check(&parse_expr_str(text)?, &arity, ns)?;
+            check(&parse_expr_str(text)?, &arity, &procs, ns)?;
         }
         if let Some(w) = sys.string_params.get("when") {
             if let Ok(e) = parse_expr_str(w) {
-                check(&e, &arity, ns)?;
+                check(&e, &arity, &procs, ns)?;
             }
         }
     }
     for f in &parsed.funcs {
+        // Array procedures are inlined at statement call sites and never
+        // compiled; their bodies contain statement calls, which are not
+        // expression-position uses.
+        if is_procedure(f) {
+            continue;
+        }
         let ns = f.namespace.as_str();
-        check(&f.body, &arity, ns)?;
+        check(&f.body, &arity, &procs, ns)?;
         let lets = to_let_stmts(&f.stmts, 0)?;
-        check_lets(&lets, &arity, ns)?;
+        check_lets(&lets, &arity, &procs, ns)?;
     }
     Ok(())
 }
@@ -3483,9 +3528,275 @@ fn check_lang_version(parsed: &ParsedProgram) -> Result<()> {
     Ok(())
 }
 
+/// True if `f` is an array procedure (RFC-0047 step 5): a `funcs` declaration
+/// with at least one `array[N]` parameter. Procedures are inlined at each
+/// statement-position call site instead of being compiled to an EIR `CALL`.
+fn is_procedure(f: &FuncDecl) -> bool {
+    f.array_params.iter().any(|p| p.is_some())
+}
+
+/// Resolves a procedure name within `ns`: try `ns.name` first, then bare (the
+/// same order as function lookup).
+fn resolve_procedure<'a>(
+    procs: &'a std::collections::BTreeMap<String, FuncDecl>,
+    ns: &str,
+    name: &str,
+) -> Option<&'a FuncDecl> {
+    if !ns.is_empty() {
+        if let Some(p) = procs.get(&format!("{ns}.{name}")) {
+            return Some(p);
+        }
+    }
+    procs.get(name)
+}
+
+/// True for a bare identifier ([A-Za-z_][A-Za-z0-9_]*), i.e. a valid array-name
+/// argument.
+fn is_plain_ident(s: &str) -> bool {
+    let s = s.trim();
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) if c == '_' || c.is_ascii_alphabetic() => {}
+        _ => return false,
+    }
+    chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
+/// Tokenizer-aware whole-identifier substitution: replaces every identifier
+/// token equal to a `rename` key, leaving all other text untouched. Used to
+/// bind an array parameter to the caller's array.
+fn rename_identifiers(text: &str, rename: &[(String, String)]) -> String {
+    if rename.is_empty() {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '_' || c.is_ascii_alphabetic() {
+            let start = i;
+            i += 1;
+            while i < chars.len() && (chars[i] == '_' || chars[i].is_ascii_alphanumeric()) {
+                i += 1;
+            }
+            let tok: String = chars[start..i].iter().collect();
+            match rename.iter().find(|(from, _)| *from == tok) {
+                Some((_, to)) => out.push_str(to),
+                None => out.push_str(&tok),
+            }
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Recursively renames array-parameter identifiers in a statement's expression
+/// texts (and in an `arr_assign` target name).
+fn rename_stmt(stmt: &UpdateStmt, rename: &[(String, String)]) -> UpdateStmt {
+    if rename.is_empty() {
+        return stmt.clone();
+    }
+    match stmt {
+        UpdateStmt::Let(name, text, ann) => {
+            UpdateStmt::Let(name.clone(), rename_identifiers(text, rename), *ann)
+        }
+        UpdateStmt::ArrAssign {
+            name,
+            idx,
+            add,
+            value,
+        } => UpdateStmt::ArrAssign {
+            name: rename_identifiers(name, rename),
+            idx: rename_identifiers(idx, rename),
+            add: *add,
+            value: rename_identifiers(value, rename),
+        },
+        UpdateStmt::Call { name, args } => UpdateStmt::Call {
+            name: name.clone(),
+            args: args.iter().map(|a| rename_identifiers(a, rename)).collect(),
+        },
+        UpdateStmt::Repeat(n, body) => {
+            UpdateStmt::Repeat(*n, body.iter().map(|s| rename_stmt(s, rename)).collect())
+        }
+        UpdateStmt::For(name, lo, hi, body) => UpdateStmt::For(
+            name.clone(),
+            *lo,
+            *hi,
+            body.iter().map(|s| rename_stmt(s, rename)).collect(),
+        ),
+        UpdateStmt::Break(cond) => {
+            UpdateStmt::Break(cond.as_ref().map(|c| rename_identifiers(c, rename)))
+        }
+        UpdateStmt::Continue(cond) => {
+            UpdateStmt::Continue(cond.as_ref().map(|c| rename_identifiers(c, rename)))
+        }
+        UpdateStmt::If(c, t, e) => UpdateStmt::If(
+            rename_identifiers(c, rename),
+            rename_identifiers(t, rename),
+            e.as_ref().map(|x| rename_identifiers(x, rename)),
+        ),
+    }
+}
+
+/// Expands one array-procedure call into the statements that bind its scalar
+/// parameters and inline its body (array parameters bound to caller arrays).
+fn expand_procedure_call(
+    proc_decl: &FuncDecl,
+    call_name: &str,
+    args: &[String],
+    procs: &std::collections::BTreeMap<String, FuncDecl>,
+    array_lens: &std::collections::BTreeMap<String, usize>,
+    stack: &mut Vec<String>,
+) -> Result<Vec<UpdateStmt>> {
+    if stack.iter().any(|k| *k == proc_decl.name) {
+        return Err(error_at(
+            Status::Invalid,
+            59,
+            0,
+            format!(
+                "array procedure [{}] is recursive; procedures are inlined and must not call themselves",
+                proc_decl.name
+            ),
+        ));
+    }
+    if args.len() != proc_decl.params.len() {
+        return Err(error_at(
+            Status::Invalid,
+            59,
+            0,
+            format!(
+                "`{call_name}` expects {} argument(s), got {}",
+                proc_decl.params.len(),
+                args.len()
+            ),
+        ));
+    }
+    let mut rename: Vec<(String, String)> = Vec::new();
+    let mut binds: Vec<UpdateStmt> = Vec::new();
+    for (k, param) in proc_decl.params.iter().enumerate() {
+        let arg = args[k].trim();
+        match proc_decl.array_params[k] {
+            Some(len) => {
+                if !is_plain_ident(arg) {
+                    return Err(error_at(
+                        Status::Invalid,
+                        59,
+                        0,
+                        format!(
+                            "`{call_name}` argument {} (parameter [{param}]) must be an array name, got [{arg}]",
+                            k + 1
+                        ),
+                    ));
+                }
+                let actual = array_lens.get(arg).copied().ok_or_else(|| {
+                    error_at(
+                        Status::Invalid,
+                        59,
+                        0,
+                        format!("`{call_name}` argument [{arg}] is not a declared array"),
+                    )
+                })?;
+                if actual != len {
+                    return Err(error_at(
+                        Status::Invalid,
+                        59,
+                        0,
+                        format!(
+                            "`{call_name}` argument [{arg}] has length {actual}, but parameter [{param}] is declared array[{len}]"
+                        ),
+                    ));
+                }
+                rename.push((param.clone(), arg.to_string()));
+            }
+            None => binds.push(UpdateStmt::Let(param.clone(), arg.to_string(), None)),
+        }
+    }
+    stack.push(proc_decl.name.clone());
+    let renamed: Vec<UpdateStmt> = proc_decl
+        .stmts
+        .iter()
+        .map(|s| rename_stmt(s, &rename))
+        .collect();
+    let body = expand_stmt_list(renamed, &proc_decl.namespace, procs, array_lens, stack)?;
+    stack.pop();
+    let mut out = binds;
+    out.extend(body);
+    Ok(out)
+}
+
+/// Expands array-procedure calls in a statement list, recursing into loop
+/// bodies. Non-procedure statement calls are kept for normal lowering.
+fn expand_stmt_list(
+    stmts: Vec<UpdateStmt>,
+    ns: &str,
+    procs: &std::collections::BTreeMap<String, FuncDecl>,
+    array_lens: &std::collections::BTreeMap<String, usize>,
+    stack: &mut Vec<String>,
+) -> Result<Vec<UpdateStmt>> {
+    let mut out: Vec<UpdateStmt> = Vec::new();
+    for s in stmts {
+        match s {
+            UpdateStmt::Call { name, args } => match resolve_procedure(procs, ns, &name) {
+                Some(p) => {
+                    let expanded =
+                        expand_procedure_call(p, &name, &args, procs, array_lens, stack)?;
+                    out.extend(expanded);
+                }
+                None => out.push(UpdateStmt::Call { name, args }),
+            },
+            UpdateStmt::Repeat(n, body) => {
+                let body = expand_stmt_list(body, ns, procs, array_lens, stack)?;
+                out.push(UpdateStmt::Repeat(n, body));
+            }
+            UpdateStmt::For(name, lo, hi, body) => {
+                let body = expand_stmt_list(body, ns, procs, array_lens, stack)?;
+                out.push(UpdateStmt::For(name, lo, hi, body));
+            }
+            other => out.push(other),
+        }
+    }
+    Ok(out)
+}
+
+/// RFC-0047 step 5: inline (monomorphize) every array-procedure call in
+/// statement position, before arity/dimension checks and lowering. Array
+/// parameters are bound to the caller's arrays by whole-identifier rename, so
+/// the expanded body's `name[i] = expr` writes target the caller's state slots
+/// and flow through the shared loop/gate lowering (RFC-0044).
+fn expand_procedures(parsed: &mut ParsedProgram) -> Result<()> {
+    let procs: std::collections::BTreeMap<String, FuncDecl> = parsed
+        .funcs
+        .iter()
+        .filter(|f| is_procedure(f))
+        .map(|f| (f.name.clone(), f.clone()))
+        .collect();
+    if procs.is_empty() {
+        return Ok(());
+    }
+    let mut array_lens: std::collections::BTreeMap<String, usize> = Default::default();
+    for e in &parsed.model.entities {
+        for (name, n) in &e.arrays {
+            array_lens.insert(name.clone(), *n);
+        }
+    }
+    for sys in &mut parsed.systems {
+        let ns = sys.namespace.clone();
+        let mut stack: Vec<String> = Vec::new();
+        let stmts = std::mem::take(&mut sys.update_stmts);
+        sys.update_stmts = expand_stmt_list(stmts, &ns, &procs, &array_lens, &mut stack)?;
+    }
+    Ok(())
+}
+
 /// Compiles an already-parsed (and merged) program to EIR.
 pub fn compile_program(mut parsed: ParsedProgram) -> Result<CompiledProgram> {
     check_lang_version(&parsed)?;
+    // RFC-0047 step 5: inline array procedures before any semantic check or
+    // lowering sees the statement calls.
+    expand_procedures(&mut parsed)?;
     check_call_arities(&parsed)?;
     check_dimensions(&parsed)?;
     // Inline `part <other-shape>` references so render paths see concrete parts.
@@ -3593,6 +3904,10 @@ they are read as a Z-spin, not euler angles",
     // per-system/per-entity function ids that start at 1).
     let mut func_ids: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
     for (i, f) in parsed.funcs.iter().enumerate() {
+        // RFC-0047 step 5: procedures are inlined, not EIR CALL targets.
+        if is_procedure(f) {
+            continue;
+        }
         func_ids.insert(f.name.clone(), 0xF000_0000 + i as u64);
     }
     // Named state slots: each entity's `state = (x = 0, …)` layout, keyed by
@@ -3696,6 +4011,11 @@ they are read as a Z-spin, not euler angles",
     let mut module = program.module.clone();
     // Append user-defined functions as EIR CALL targets (reserved high ids).
     for (i, f) in parsed.funcs.iter().enumerate() {
+        // RFC-0047 step 5: array procedures are expanded into their callers,
+        // so they have no EIR function body of their own.
+        if is_procedure(f) {
+            continue;
+        }
         let id = 0xF000_0000 + i as u64;
         let arg_count = f.params.len() as u32;
         let slot_regs: Vec<u32> = (0..arg_count).map(|p| p + 1).collect();
@@ -3738,6 +4058,26 @@ they are read as a Z-spin, not euler angles",
         // bodies do not have; reject them at compile time.
         if expr_has_query(&f.body) || stmts_have_query(&lets) {
             return Err(error(Status::Invalid, 70));
+        }
+        // `sN` in a function body aliases the argument registers, not the
+        // entity's state slots. An in-range `sN` is the documented alias for
+        // that parameter; one past the last parameter names no argument and
+        // would silently read register 0, so reject that spelling.
+        let param_count = f.params.len();
+        if let Some(n) = expr_out_of_range_slot(&f.body, param_count)
+            .or_else(|| stmts_out_of_range_slot(&lets, param_count))
+        {
+            return Err(error_at(
+                Status::Invalid,
+                111,
+                0,
+                format!(
+                    "function `{}` reads `s{n}`, but it declares {} parameter(s); \
+inside `funcs` `sN` is the argument in that position, not the entity's state — \
+use the parameter name",
+                    f.name, param_count
+                ),
+            ));
         }
         // Lower the body statements in order. `let`/loops go through the shared
         // block lowerer; a control-flow `if … { return … }` emits a real branch

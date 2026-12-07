@@ -16,6 +16,7 @@ use pest::Parser;
 #[grammar = "src/lang.pest"]
 struct LangParser;
 
+
 /// Reads a `value` pair: a single number, or a fraction `a / b`.
 pub(crate) fn parse_value(pair: Pair<'_, Rule>) -> f64 {
     let nums: Vec<f64> = pair
@@ -440,6 +441,32 @@ pub(crate) fn parse_let_parts(
     Ok((name, nxt.as_str().trim().to_string(), None))
 }
 
+/// Detail 112: the same left-hand side is written twice in one system. Rules
+/// are keyed by LHS, so the earlier write is discarded silently — which reads as
+/// "the last line wins" and hides the first. `verb` names the write kind
+/// ("integrated" for `inte slot = rate`, "assigned" for `slot = expr`).
+fn duplicate_rule(decl: &SystemDecl, key: &str, verb: &str) -> crate::Error {
+    error_at(
+        Status::Invalid,
+        112,
+        decl.byte_offset,
+        format!(
+            "duplicate rule for `{key}` in `{}`: each slot may be {verb} at \
+most once per system (the earlier rule was discarded)",
+            decl.kind
+        ),
+    )
+}
+
+/// Detail 112 for an assignment (`slot = expr`, `s[i] = expr`, `name[i] = expr`,
+/// `pos.x = expr`).
+fn reject_duplicate_assign(decl: &SystemDecl, key: &str) -> Result<()> {
+    if decl.assigns.contains_key(key) {
+        return Err(duplicate_rule(decl, key, "written"));
+    }
+    Ok(())
+}
+
 pub(crate) fn store_param(
     param: Pair<'_, Rule>,
     decl: &mut SystemDecl,
@@ -497,12 +524,11 @@ pub(crate) fn store_param(
         decl.update_stmts.push(stmt);
         return Ok(());
     }
-    // A bare call statement (`fset(field, i, j, v)`) runs for its side
-    // effect; bound to the `_` local and discarded.
+    // A bare call statement: either an array-procedure expansion site
+    // (RFC-0047 step 5) or a pure-function call run for its side effect.
     if first.as_rule() == Rule::call {
-        let text = first.as_str().trim().to_string();
-        decl.update_stmts
-            .push(UpdateStmt::Let("_".to_string(), text, None));
+        let (name, args) = parse_call_parts(first)?;
+        decl.update_stmts.push(UpdateStmt::Call { name, args });
         return Ok(());
     }
     if first.as_rule() == Rule::ode_stmt || first.as_rule() == Rule::add_stmt {
@@ -517,6 +543,13 @@ pub(crate) fn store_param(
         if expr.as_rule() != Rule::expr {
             return Err(error(Status::Invalid, 55));
         }
+        // A rule is keyed by its left-hand side, so a repeated LHS would
+        // silently drop the earlier rule (the map keeps the last write). The
+        // system barrier makes rule order irrelevant for *distinct* slots, so
+        // the only thing a duplicate can express is a mistake — say so.
+        if decl.update.contains_key(&key) {
+            return Err(duplicate_rule(decl, &key, "integrated"));
+        }
         decl.update.insert(key, expr.as_str().trim().to_string());
         return Ok(());
     }
@@ -526,6 +559,7 @@ pub(crate) fn store_param(
         if rhs.as_rule() != Rule::expr {
             return Err(error(Status::Invalid, 55));
         }
+        reject_duplicate_assign(decl, &key)?;
         decl.assigns.insert(key, rhs.as_str().trim().to_string());
         return Ok(());
     }
@@ -537,6 +571,7 @@ pub(crate) fn store_param(
         if rhs.as_rule() != Rule::expr {
             return Err(error(Status::Invalid, 55));
         }
+        reject_duplicate_assign(decl, &key)?;
         decl.assigns.insert(key, rhs.as_str().trim().to_string());
         return Ok(());
     }
@@ -546,6 +581,7 @@ pub(crate) fn store_param(
         if rhs.as_rule() != Rule::expr {
             return Err(error(Status::Invalid, 55));
         }
+        reject_duplicate_assign(decl, &key)?;
         decl.assigns.insert(key, rhs.as_str().trim().to_string());
         return Ok(());
     }
@@ -784,6 +820,20 @@ pub(crate) fn parse_for_bound(
     }
 }
 
+/// Splits a parsed `call` pair into its function name and raw argument
+/// texts. `call = { func_name ~ "(" ~ expr? ~ ("," ~ expr)* ~ ")" }`.
+pub(crate) fn parse_call_parts(pair: Pair<'_, Rule>) -> Result<(String, Vec<String>)> {
+    let mut it = pair.into_inner();
+    let name = next_pair(&mut it)?.as_str().to_string();
+    let mut args = Vec::new();
+    for a in it {
+        if a.as_rule() == Rule::expr {
+            args.push(a.as_str().trim().to_string());
+        }
+    }
+    Ok((name, args))
+}
+
 /// Number of statements a statement tree unrolls into (loops multiply; `for`
 /// adds one index binding per iteration).
 pub(crate) fn unrolled_size(stmts: &[UpdateStmt]) -> usize {
@@ -792,6 +842,7 @@ pub(crate) fn unrolled_size(stmts: &[UpdateStmt]) -> usize {
         .map(|s| match s {
             UpdateStmt::Let(..)
             | UpdateStmt::ArrAssign { .. }
+            | UpdateStmt::Call { .. }
             | UpdateStmt::Break(_)
             | UpdateStmt::Continue(_) => 1,
             UpdateStmt::If(..) => 1,
@@ -917,6 +968,14 @@ pub(crate) fn to_let_stmts(stmts: &[UpdateStmt], offset: usize) -> Result<Vec<Le
                 add: *add,
                 value: parse_expr_str(value)?,
             }),
+            // A residual pure-function call in statement position: keep the
+            // previous `let _ = name(args)` lowering so its side effect runs
+            // and the result is discarded. (Array procedures are expanded
+            // before lowering and never reach here.)
+            UpdateStmt::Call { name, args } => Ok(LetStmt::Let(
+                "_".to_string(),
+                parse_expr_str(&format!("{name}({})", args.join(",")))?,
+            )),
             UpdateStmt::Repeat(n, body) => Ok(LetStmt::Repeat(*n, to_let_stmts(body, offset)?)),
             UpdateStmt::For(name, lo, hi, body) => Ok(LetStmt::For(
                 name.clone(),
@@ -982,6 +1041,12 @@ pub(crate) fn build_loop_body<'a>(
                     value,
                 });
             }
+            // A statement-position call inside a loop body: an array
+            // procedure is expanded before lowering, a pure call discarded.
+            Rule::call => {
+                let (name, args) = parse_call_parts(inner)?;
+                body.push(UpdateStmt::Call { name, args });
+            }
             Rule::break_stmt | Rule::continue_stmt => {
                 // Children: [kw] or [kw, if_kw, expr].
                 let is_break = inner.as_rule() == Rule::break_stmt;
@@ -1025,6 +1090,11 @@ pub(crate) fn strip_trailing_comment(text: &str) -> &str {
 
 /// A plain numeric scalar: a single number or an `a / b` fraction. Any other
 /// text (operators, state-slot identifiers) is treated as an expression.
+///
+/// The `a / b` branch is the **same** reading the expression gives a ratio of
+/// two integer literals (`1 / 60` = 0.0166…, see `is_int_literal` in `lower.rs`):
+/// a `value` token and a rule body must not disagree about what `1 / 60` means.
+/// Keep the two in sync — a divergence here is a positional reinterpretation.
 pub(crate) fn parse_scalar_number(text: &str) -> Option<f64> {
     let t = strip_trailing_comment(text);
     if let Ok(v) = t.parse::<f64>() {
@@ -2405,6 +2475,7 @@ pub fn parse(source: &str) -> Result<ParsedProgram> {
                     let mut inner = func.into_inner();
                     let name = next_pair(&mut inner)?.as_str().to_string();
                     let mut params = Vec::new();
+                    let mut array_params: Vec<Option<usize>> = Vec::new();
                     let mut param_units = Vec::new();
                     let mut ret_unit = None;
                     let mut body_child: Option<Pair<'_, Rule>> = None;
@@ -2414,13 +2485,30 @@ pub fn parse(source: &str) -> Result<ParsedProgram> {
                                 for pd in child.into_inner() {
                                     let mut pdi = pd.into_inner();
                                     params.push(next_pair(&mut pdi)?.as_str().to_string());
-                                    let u = match pdi.next() {
+                                    let (u, ap) = match pdi.next() {
                                         Some(ue) if ue.as_rule() == Rule::unit_expr => {
-                                            Some(parse_unit_expr(ue)?)
+                                            (Some(parse_unit_expr(ue)?), None)
                                         }
-                                        _ => None,
+                                        // `array_param` = "array" "[" digit+ "]".
+                                        // The digits are anonymous tokens with no
+                                        // inner pairs (the same reason
+                                        // `parse_array_field` reads its text), so
+                                        // take the length from the rule text.
+                                        Some(ap) => {
+                                            let digits: String = ap
+                                                .as_str()
+                                                .chars()
+                                                .filter(|c| c.is_ascii_digit())
+                                                .collect();
+                                            let n: usize = digits
+                                                .parse()
+                                                .map_err(|_| error(Status::Invalid, 55))?;
+                                            (None, Some(n))
+                                        }
+                                        None => (None, None),
                                     };
                                     param_units.push(u);
+                                    array_params.push(ap);
                                 }
                             }
                             Rule::unit_expr => ret_unit = Some(parse_unit_expr(child)?),
@@ -2429,6 +2517,15 @@ pub fn parse(source: &str) -> Result<ParsedProgram> {
                         }
                     }
                     let body_pair = body_child.ok_or(error(Status::Invalid, 55))?;
+                    // `len(param)` inside a procedure body resolves against the
+                    // declared array-parameter lengths at parse time, so a loop
+                    // bound such as `for i in 0..len(y)` is concrete.
+                    let mut func_lens = array_lens.clone();
+                    for (i, p) in params.iter().enumerate() {
+                        if let Some(n) = array_params[i] {
+                            func_lens.insert(p.clone(), n);
+                        }
+                    }
                     // Body: a bare expression, or statements ending with an
                     // explicit `return expr`. `func_body` is transparent, so
                     // its child (`func_stmts` or `expr`) appears directly.
@@ -2454,8 +2551,17 @@ pub fn parse(source: &str) -> Result<ParsedProgram> {
                                         stmts.push(build_loop_stmt(
                                             children[i].clone(),
                                             0,
-                                            &array_lens,
+                                            &func_lens,
                                         )?);
+                                        i += 1;
+                                    }
+                                    Rule::call => {
+                                        let (cname, cargs) =
+                                            parse_call_parts(children[i].clone())?;
+                                        stmts.push(UpdateStmt::Call {
+                                            name: cname,
+                                            args: cargs,
+                                        });
                                         i += 1;
                                     }
                                     Rule::if_stmt => {
@@ -2493,11 +2599,35 @@ pub fn parse(source: &str) -> Result<ParsedProgram> {
                             // returns 0.0 on its false path).
                             let body = match body {
                                 Some(e) => e,
+                                // A pure function whose whole body is one call is
+                                // the documented "bare scalar expression" form:
+                                // `func_stmts` captures the call before `expr` can
+                                // (a call is also a statement), so recover it as the
+                                // return value instead of rejecting the body.
+                                None if stmts.len() == 1
+                                    && matches!(stmts[0], UpdateStmt::Call { .. })
+                                    && !array_params.iter().any(|p| p.is_some()) =>
+                                {
+                                    match stmts.remove(0) {
+                                        UpdateStmt::Call { name, args } => {
+                                            parse_expr_str(&format!("{name}({})", args.join(",")))?
+                                        }
+                                        // Not a call: nothing to recover, so report
+                                        // the body as invalid below.
+                                        _ => return Err(error(Status::Invalid, 55)),
+                                    }
+                                }
                                 // A terminal control-flow `if` supplies the result
                                 // via its branch returns; the fall-through is a
                                 // dummy (a no-`else` terminal `if` returns 0.0).
                                 None => match stmts.last() {
                                     Some(UpdateStmt::If(..)) => Expr::Const(0.0),
+                                    // A procedure (any array parameter) has no
+                                    // return value; its body's effect is the
+                                    // caller-array writes. Use a dummy body.
+                                    _ if array_params.iter().any(|p| p.is_some()) => {
+                                        Expr::Const(0.0)
+                                    }
                                     _ => return Err(error(Status::Invalid, 55)),
                                 },
                             };
@@ -2509,6 +2639,7 @@ pub fn parse(source: &str) -> Result<ParsedProgram> {
                         name,
                         namespace: String::new(),
                         params,
+                        array_params,
                         param_units,
                         ret_unit,
                         stmts,

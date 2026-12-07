@@ -76,6 +76,10 @@ pub enum UpdateStmt {
         add: bool,
         value: String,
     },
+    /// A statement-position call name(args) (RFC-0047 step 5). If name
+    /// resolves to an array procedure it is expanded before lowering;
+    /// otherwise it is a pure-function call whose result is discarded.
+    Call { name: String, args: Vec<String> },
 }
 /// A lowered (resolved) statement tree: the `Expr` form of [`UpdateStmt`],
 /// stored per system and unrolled with gates during EIR lowering.
@@ -211,7 +215,14 @@ pub struct FuncDecl {
     /// body resolves unqualified parameter/slot names within it first.
     pub namespace: String,
     pub params: Vec<String>,
-    /// Declared unit of each parameter (aligned with `params`), if annotated.
+    /// For each parameter (aligned with params), its declared array length
+    /// (a: array[4] gives Some(4)), or None for a scalar/unit parameter. A
+    /// declaration with any array parameter is a procedure: instead of being
+    /// compiled to an EIR CALL it is inlined (monomorphized) at each
+    /// statement-position call site, so its body may write the caller's
+    /// arrays (RFC-0047 step 5).
+    pub array_params: Vec<Option<usize>>,
+    /// Declared unit of each parameter (aligned with params), if annotated.
     pub param_units: Vec<Option<crate::units::Dim>>,
     /// Declared unit of the return value, if annotated (`: [unit]`).
     pub ret_unit: Option<crate::units::Dim>,

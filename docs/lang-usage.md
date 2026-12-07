@@ -464,7 +464,9 @@ Presentation never affects the simulation. Attributes:
 entity ball { position = (0, 5, 0) sphere = 0.3; color = 0xFF6B4A; opacity = 1.0; glow = 0.3; label = true }
 ```
 
-* `color = 0xRRGGBB` (exactly 6 hex digits), `opacity` `[0,1]`, `glow` (emissive), `label = false` hides
+* `color = 0xRRGGBB` (exactly 6 hex digits), `opacity` `[0,1]`, `glow` (emissive
+  intensity; default `0` — bodies are lit by the scene, so set `glow` on stars and
+  other emitters to make them shine), `label = false` hides
   the name, `size = v | (dx,dy,dz)` sets marker/box size. These are checked:
   an `opacity` outside `[0,1]` is detail 105, a malformed colour detail 64, and every field of one
   `entity` / `pool` body may appear **at most once** (a repeat is detail 107 — `tag` is the
@@ -665,14 +667,21 @@ Casts: `i64(x)`/`i32(x)`/`u64(x)`/`u32(x)` truncate toward zero,
 
 **Integer values (RFC-0043).** A number literal with no `.`/exponent (`2`, `-7`)
 is an exact **integer**; a literal with a fraction (`2.0`, `1e-3`) is an f64.
-Integer arithmetic is exact and truncating: `7 / 2 == 3`, `7 % 3 == 1`, and
-`1 / 2 == 0`. An expression is integer only when *both* operands are integers —
-a single fractional operand widens the whole expression: `2.5 + 1 == 3.5`,
-`1.0 / 2.0 == 0.5`. `let n: i64 = expr` binds an exact integer (truncating a
-float `expr` toward zero and trapping on a non-finite one, detail 18); `n / 2`
-then stays integer, while writing `n` to a state slot (`slot = n`) widens it to
-f64. This is intentional and documented — old programs that relied on
-`1 / 2 == 0.5` must write `1.0 / 2.0`.
+Integer arithmetic is exact and truncating: `7 % 3 == 1`, `2.5 + 1 == 3.5`. An
+expression is integer only when *both* operands are integers — a single
+fractional operand widens the whole expression: `1.0 / 2.0 == 0.5`.
+`let n: i64 = expr` binds an exact integer (truncating a float `expr` toward
+zero and trapping on a non-finite one, detail 18); `n / 2` then stays integer,
+while writing `n` to a state slot (`slot = n`) widens it to f64.
+
+**A ratio of two integer *literals* is a ratio, not integer division.**
+`1 / 60` is `0.0166…`, exactly as the `value` token reads it in a declaration
+(`dt = 1 / 60`, `(1/60, 0, 0)`, `params { k = 1/60 }`) — one spelling, one
+meaning, in every position. Integer division applies to integer-typed *values*,
+where the intent is declared rather than inferred from two bare literals: after
+`let n: i64 = 7`, `n / 2 == 3`; or write `i64(7.0 / 2.0) == 3` outright.
+`let n: i64 = 7 / 2` is still `3` (truncating the ratio toward zero gives the
+same answer integer division did).
 
 `print(x)` is a debugging builtin: it records `x` in the run log (shown by
 `pwe run` / the live viewer) and returns `x` unchanged — write `let _ = print(x)`.

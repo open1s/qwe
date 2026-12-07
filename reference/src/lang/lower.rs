@@ -1533,6 +1533,23 @@ pub(crate) fn const_u64_reg(
     r
 }
 
+/// Whether an expression is a bare integer literal (`7`, `-7`).
+///
+/// A division of two such literals is a **ratio** — `1 / 60` is `0.0166…`, the
+/// same reading the `value` token has in a declaration (`dt = 1 / 60`,
+/// `(1/60, 0, 0)`, `params { k = 1/60 }`). One spelling therefore carries one
+/// meaning in every position; the old rule made it `0` inside a rule body and
+/// `0.0166…` in a parameter, decided by position alone. Exact integer division
+/// stays available for integer-typed *values* (`let n: i64 = 7; n / 2`), where
+/// the intent is declared rather than inferred from two bare literals.
+fn is_int_literal(e: &Expr) -> bool {
+    match e {
+        Expr::Int(_) => true,
+        Expr::Neg(a) => is_int_literal(a),
+        _ => false,
+    }
+}
+
 /// The surface value kind of an expression (RFC-0043). Only `Int` and `Float`
 /// are needed for the arithmetic rule; comparisons/logicals are handled
 /// separately and every unknown operand coerces to f64.
@@ -1547,6 +1564,8 @@ fn expr_kind(e: &Expr, int_locals: &ExprIntLocals) -> Kind {
             }
         }
         Expr::Neg(a) => expr_kind(a, int_locals),
+        // A ratio of two integer literals is an f64, like the `value` token.
+        Expr::Div(a, b) if is_int_literal(a) && is_int_literal(b) => Kind::Float,
         // `Int op Int` is exact integer (RFC-0043); any other pair is f64.
         Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b) | Expr::Rem(a, b) => {
             if expr_kind(a, int_locals) == Kind::Int && expr_kind(b, int_locals) == Kind::Int {
@@ -1593,7 +1612,10 @@ fn arith_rule(
     let int_locs = ctx.int_locals.clone().unwrap_or(empty);
     let a_int = expr_kind(&a, &int_locs) == Kind::Int;
     let b_int = expr_kind(&b, &int_locs) == Kind::Int;
-    if a_int && b_int {
+    // A ratio of two integer literals (`1 / 60`) divides in f64, exactly like
+    // the `value` token in a declaration — never the truncating `I64` division.
+    let ratio = op == crate::eir::Opcode::Div && is_int_literal(&a) && is_int_literal(&b);
+    if a_int && b_int && !ratio {
         let ra = lower_expr(&a, ctx, next_id, out);
         let rb = lower_expr(&b, ctx, next_id, out);
         return binary_typed(op, ra, rb, crate::eir::ValueType::I64, next_id, out);
@@ -1615,7 +1637,9 @@ fn arith_rule(
 
 /// Whether an expression already yields an exact integer (RFC-0043), so an
 /// integer-annotated `let` needs no `F64ToI64` coercion. Integer literals,
-/// integer-typed locals, and arithmetic over them qualify.
+/// integer-typed locals, and arithmetic over them qualify — except a ratio of
+/// two integer literals (`1 / 60`), which is an f64 and is truncated by the
+/// coercion exactly as integer division would have been.
 fn expr_is_integer(
     e: &Expr,
     int_locals: &std::cell::RefCell<std::collections::BTreeSet<String>>,
@@ -1624,7 +1648,12 @@ fn expr_is_integer(
         Expr::Int(_) => true,
         Expr::Name(n) => int_locals.borrow().contains(n),
         Expr::Neg(a) => expr_is_integer(a, int_locals),
-        Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b) | Expr::Rem(a, b) => {
+        Expr::Div(a, b) => {
+            !(is_int_literal(a) && is_int_literal(b))
+                && expr_is_integer(a, int_locals)
+                && expr_is_integer(b, int_locals)
+        }
+        Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Rem(a, b) => {
             expr_is_integer(a, int_locals) && expr_is_integer(b, int_locals)
         }
         _ => false,
@@ -2097,6 +2126,55 @@ pub(crate) fn stmts_have_query(stmts: &[LetStmt]) -> bool {
         }
         LetStmt::Repeat(_, body) | LetStmt::For(_, _, _, body) => stmts_have_query(body),
         LetStmt::Break(g) | LetStmt::Continue(g) => g.as_ref().map(expr_has_query).unwrap_or(false),
+    })
+}
+
+/// The first positional state slot (`sN`) an expression reads that is **out of
+/// range** for a `funcs` body with `params` parameters, if any.
+///
+/// Inside a `funcs` body `sN` is not the entity's state slot: the argument
+/// registers are numbered from 1, so `sN` with `N < params` is the documented
+/// alias for parameter `N` (see the `funcs` grammar comment and the `slot_regs`
+/// mapping in `compile_program`). An `sN` at or beyond `params` names no
+/// argument, and lowering would silently read register 0 — so that spelling is
+/// rejected (detail 111) rather than quietly returning a wrong value.
+pub(crate) fn expr_out_of_range_slot(expr: &Expr, params: usize) -> Option<usize> {
+    match expr {
+        Expr::Slot(i) => (*i >= params).then_some(*i),
+        Expr::Add(a, b)
+        | Expr::Sub(a, b)
+        | Expr::Mul(a, b)
+        | Expr::Div(a, b)
+        | Expr::Rem(a, b)
+        | Expr::Cmp(_, a, b)
+        | Expr::And(a, b)
+        | Expr::Or(a, b) => {
+            expr_out_of_range_slot(a, params).or_else(|| expr_out_of_range_slot(b, params))
+        }
+        Expr::Not(a) | Expr::Neg(a) | Expr::SlotDyn(a) | Expr::Index(_, a) => {
+            expr_out_of_range_slot(a, params)
+        }
+        Expr::Call(_, args) => args.iter().find_map(|a| expr_out_of_range_slot(a, params)),
+        _ => None,
+    }
+}
+
+/// The first out-of-range positional slot read anywhere in a statement tree.
+pub(crate) fn stmts_out_of_range_slot(stmts: &[LetStmt], params: usize) -> Option<usize> {
+    stmts.iter().find_map(|s| match s {
+        LetStmt::Let(_, e) | LetStmt::LetInt(_, e) => expr_out_of_range_slot(e, params),
+        LetStmt::ArrAssign { idx, value, .. } => {
+            expr_out_of_range_slot(idx, params).or_else(|| expr_out_of_range_slot(value, params))
+        }
+        LetStmt::If(c, t, e) => expr_out_of_range_slot(c, params)
+            .or_else(|| expr_out_of_range_slot(t, params))
+            .or_else(|| e.as_ref().and_then(|x| expr_out_of_range_slot(x, params))),
+        LetStmt::Repeat(_, body) | LetStmt::For(_, _, _, body) => {
+            stmts_out_of_range_slot(body, params)
+        }
+        LetStmt::Break(g) | LetStmt::Continue(g) => {
+            g.as_ref().and_then(|x| expr_out_of_range_slot(x, params))
+        }
     })
 }
 

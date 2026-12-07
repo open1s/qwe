@@ -121,6 +121,8 @@ pub fn detail_name(detail: u32) -> &'static str {
         107 => "duplicate option or field (each may appear at most once)",
         108 => "unknown or invalid option",
         109 => "unknown array name (RFC-0044: no `name.0 … name.k` state run)",
+        111 => "`sN` used inside a `funcs` body (it aliases the argument, not state)",
+        112 => "duplicate rule for one slot in a system (the earlier write was discarded)",
         4 => "EIR operand/type validation failed (compiler bug)",
         6 => "EIR result type unspecified (compiler bug)",
         _ => "unspecified compile error",

@@ -19,18 +19,28 @@ funcs_section = { "funcs" ~ "{" ~ func_def* ~ "}" }
 // `return expr`.
 func_def = { ident ~ "(" ~ param_decl_list? ~ ")" ~ (":" ~ unit_expr)? ~ "{" ~ func_body ~ "}" }
 func_body = _{ func_stmts | expr }
-func_stmts = { (func_item ~ ";"?)+ ~ func_return? }
+// A statement body. The trailing `&"}"` is what keeps this alternative from
+// capturing a body that is really a bare *expression*: `func_item` includes
+// `call`, so without it `{ f(x) + 1.0 }` would parse `f(x)` as a statement and
+// then fail to find the closing brace, instead of falling through to `expr`.
+// `func_item` may also be empty so a body that is only `return expr` parses.
+func_stmts = { (func_item ~ ";"?)* ~ func_return? ~ &"}" }
 // Function-body statements. `if_stmt` is a control-flow branch (its branches
 // must `return`), so function calls form a real call stack and recursion works
 // — unlike the eager `if(c,a,b)` expression, which evaluates both branches.
-func_item = _{ let_stmt | repeat_stmt | for_stmt | if_stmt }
+func_item = _{ let_stmt | repeat_stmt | for_stmt | if_stmt | call }
 if_stmt = { if_kw ~ expr ~ "{" ~ if_body ~ "}" ~ (else_kw ~ "{" ~ if_body ~ "}")? }
 if_body = _{ func_return }
 else_kw = @{ "else" ~ !(ASCII_ALPHANUMERIC | "_") }
 func_return = _{ return_kw ~ expr ~ ";"? }
 param_decl_list = { param_decl ~ ("," ~ param_decl)* }
-// A function parameter with an optional unit annotation (`x`, `x: [m]`).
-param_decl = { ident ~ (":" ~ unit_expr)? }
+// A function parameter: an optional type annotation — a unit (`x: [m]`) or a
+// fixed-length array (`a: array[4]`). A parameter declared as an array makes
+// the declaration an inlined *procedure* (RFC-0047 step 5): it is expanded at
+// each statement-position call site, so its body may write the caller's arrays.
+param_decl = { ident ~ (":" ~ param_type)? }
+param_type = _{ array_param | unit_expr }
+array_param = { "array" ~ "[" ~ ASCII_DIGIT+ ~ "]" }
 
 // -- world model -------------------------------------------------------------
 world_section = { "world" ~ "{" ~ world_item* ~ "}" }
@@ -224,7 +234,7 @@ for_range = { for_bound ~ ".." ~ for_bound }
 for_bound = { len_call | number }
 len_call = { "len" ~ "(" ~ ident ~ ")" }
 repeat_item = { (let_stmt | repeat_stmt | for_stmt | break_stmt | continue_stmt
-                | arr_assign) ~ ";"? }
+                | arr_assign | call) ~ ";"? }
 // RFC-0044: an array-element assignment in a loop body — `name[i] = expr` /
 // `name[i] += expr`. The loop unrolls it like a `let`, the index is checked
 // against the array's declared length, and the write is gated by the

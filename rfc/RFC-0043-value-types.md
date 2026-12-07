@@ -65,8 +65,17 @@ must remain byte-identical (`step_cross`).
 
 Source-compatible: `1.0`-style literals are unchanged; `2` (no decimal) becomes
 `Int` and coerces where a number is required, so existing programs keep working.
-The one behavioral edge — `1 / 2` (both integer literals) now yields `0` instead
-of `0.5` — is intentional (integer division) and documented.
+
+The one behavioral edge this RFC introduced — `1 / 2` (both integer literals)
+yielding `0` instead of `0.5` — was **withdrawn**. It made the same two tokens
+mean `0` inside a rule body and `0.0166…` in a `dt`/ratio position
+(`dt = 1 / 60`, `(1/60, 0, 0)`, `params { k = 1/60 }`), so the meaning was
+decided by position rather than by the source text. A division of two integer
+*literals* is now a **ratio** and evaluates in f64 everywhere; exact integer
+division applies to integer-typed *values*, where the intent is declared
+(`let n: i64 = 7; n / 2 == 3`, or `i64(7.0 / 2.0) == 3`). `let n: i64 = 7 / 2`
+still yields `3`, because truncating the ratio toward zero gives the same
+answer integer division did — so no integer-annotated binding changes value.
 
 ## Alternatives
 
@@ -75,3 +84,7 @@ of `0.5` — is intentional (integer division) and documented.
 - **Auto-narrow every integer literal to `Int`** without `let` tracking:
   simpler but makes `1 / 2` a surprising `0` in more places. The `let`-tracked
   variant is safer and is what this RFC specifies.
+- **Make `/` always real division**: one rule with no cases, but it silently
+  reinterprets an explicitly `i64`-annotated value (`let n: i64 = 7; n / 2`),
+  discarding a declared intent. Rejected in favour of scoping the ratio to
+  literals, which is exactly the ambiguous case.
