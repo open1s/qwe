@@ -205,8 +205,8 @@ impl State {
     }
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(Self::MAX_STATE_SLOTS * Self::SLOT_BYTES);
-        for i in 0..Self::MAX_STATE_SLOTS {
-            push_f64(&mut out, self.values[i]);
+        for v in &self.values {
+            push_f64(&mut out, *v);
         }
         out
     }

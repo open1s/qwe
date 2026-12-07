@@ -15,7 +15,11 @@ fn proc_with_array_params_parses() {
             for i in 0..len(y) { y[i] = x[i] * k } } }
     "#;
     let prog = parse(src).unwrap_or_else(|e| {
-        panic!("array-parameter proc must parse: {}\n{}", e.detail, diagnose(src, &e));
+        panic!(
+            "array-parameter proc must parse: {}\n{}",
+            e.detail,
+            diagnose(src, &e)
+        );
     });
     let f = prog
         .funcs
@@ -23,7 +27,12 @@ fn proc_with_array_params_parses() {
         .find(|f| f.name == "scale_out")
         .expect("scale_out must be declared");
     assert_eq!(f.params, vec!["y", "x", "k"], "params = {:?}", f.params);
-    assert_eq!(f.array_params, vec![Some(4), Some(4), None], "array lens = {:?}", f.array_params);
+    assert_eq!(
+        f.array_params,
+        vec![Some(4), Some(4), None],
+        "array lens = {:?}",
+        f.array_params
+    );
 }
 
 /// Regression: a `#` comment inside an `update` block must not swallow the
@@ -4032,7 +4041,10 @@ fn a_ratio_of_two_integer_literals_means_one_thing_everywhere() {
     let ratio = 1.0 / 60.0;
     assert_eq!(st.values[0], ratio, "a rule body reads 1/60 as a ratio");
     assert_eq!(st.values[1], ratio, "the fractional spelling agrees");
-    assert_eq!(st.values[2], ratio, "a `params` value reads 1/60 as a ratio");
+    assert_eq!(
+        st.values[2], ratio,
+        "a `params` value reads 1/60 as a ratio"
+    );
     assert_eq!(
         rt.scene.sim_time, ratio,
         "the `dt` parameter reads 1/60 as a ratio"
@@ -4057,7 +4069,10 @@ fn integer_division_survives_for_integer_typed_values() {
     let st = rt.scene.get(EntityId(1)).unwrap().state.as_ref().unwrap();
     assert_eq!(st.values[0], 3.0, "n / 2 stays integer for an i64 local");
     assert_eq!(st.values[1], 3.0, "n % 4 stays integer");
-    assert_eq!(st.values[2], 3.0, "i64(a / b) is the explicit integer division");
+    assert_eq!(
+        st.values[2], 3.0,
+        "i64(a / b) is the explicit integer division"
+    );
 }
 
 #[test]
@@ -5899,7 +5914,7 @@ fn procedure_writes_caller_array() {
     assert_eq!(&st.values[5..9], &[2.0, 4.0, 6.0, 8.0], "{:?}", st.values);
 }
 
-/// A matrix-vector product written as an inlined procedure: y[i] += ... 
+/// A matrix-vector product written as an inlined procedure: y[i] += ...
 /// accumulates through nested loops and sees earlier writes in the same step
 /// (dt = 1.0, so += integrates exactly once).
 #[test]
@@ -5992,4 +6007,3 @@ fn procedure_in_expression_position_is_rejected() {
         Err(e) => assert_eq!(e.detail, 59, "detail = {}", e.detail),
     }
 }
-

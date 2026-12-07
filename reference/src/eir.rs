@@ -441,6 +441,17 @@ impl Regs {
             def: vec![false; cap],
         }
     }
+    /// Prepares a recycled frame for reuse. Only presence is cleared: every
+    /// read is presence-gated, so the value array can keep stale bytes and the
+    /// O(cap) zeroing of `vals` is skipped entirely.
+    #[inline]
+    fn reset(&mut self, cap: usize) {
+        if self.vals.len() < cap {
+            self.vals.resize(cap, Immediate::U64(0));
+            self.def.resize(cap, false);
+        }
+        self.def.fill(false);
+    }
     #[inline]
     fn get(&self, r: &u32) -> Option<&Immediate> {
         let i = *r as usize;
@@ -459,6 +470,45 @@ impl Regs {
         }
         self.vals[i] = v;
         self.def[i] = true;
+    }
+}
+
+/// A caller frame suspended by `CALL`: where to resume and its register file.
+/// Holding the register file by value (rather than in a depth-indexed
+/// `Vec<Regs>`) is what lets the interpreter's hot loop keep the live frame in
+/// locals.
+struct Suspended {
+    fi: usize,
+    /// Return address: the instruction index one past the `CALL`.
+    pc: usize,
+    regs: Regs,
+}
+
+/// Register files recycled across calls. A step allocates its frames once and
+/// hands them back on return, so a steady-state step neither allocates nor
+/// zeroes a register file. Bounded by [`MAX_CALL_DEPTH`], the deepest tree the
+/// interpreter will build.
+#[derive(Default)]
+pub(crate) struct FramePool {
+    free: Vec<Regs>,
+}
+
+impl FramePool {
+    #[inline]
+    fn take(&mut self, cap: usize) -> Regs {
+        match self.free.pop() {
+            Some(mut r) => {
+                r.reset(cap);
+                r
+            }
+            None => Regs::new(cap),
+        }
+    }
+    #[inline]
+    fn give(&mut self, r: Regs) {
+        if self.free.len() < MAX_CALL_DEPTH {
+            self.free.push(r);
+        }
     }
 }
 
@@ -1492,15 +1542,20 @@ impl EirModule {
     ) -> Result<Vec<WorldWrite>> {
         let _ = (world, version);
         let index = self.prepare_index();
-        self.execute_with_index(rt, env, &index)
+        self.execute_with_index(rt, env, &index, &mut FramePool::default())
     }
 
     /// Executes all entry functions using a precomputed [`CallIndex`].
+    ///
+    /// `pool` recycles register files across calls; a caller that steps the
+    /// same module repeatedly should keep one pool for the whole run so a
+    /// steady-state step allocates nothing.
     pub(crate) fn execute_with_index(
         &self,
         rt: &mut dyn EirRuntime,
         env: &mut ExecEnv,
         index: &CallIndex,
+        pool: &mut FramePool,
     ) -> Result<Vec<WorldWrite>> {
         let mut writes: Vec<WorldWrite> = Vec::new();
         for &entry in &index.order {
@@ -1519,6 +1574,7 @@ impl EirModule {
                     &index.index_of,
                     entry,
                     &mut writes,
+                    pool,
                 )?;
             }
         }
@@ -1526,8 +1582,8 @@ impl EirModule {
     }
 
     /// Executes a function (and, via `CALL`, its callee tree) starting at
-    /// `entry`, appending writes/events. Uses a frame stack so nested calls
-    /// return to their caller's return address; recursion is depth-capped.
+    /// `entry`, appending writes/events. Nested calls return to their caller's
+    /// return address; recursion is depth-capped.
     #[allow(clippy::too_many_arguments)]
     fn run_call_tree(
         &self,
@@ -1537,31 +1593,49 @@ impl EirModule {
         index_of: &std::collections::HashMap<u64, usize>,
         entry: usize,
         writes: &mut Vec<WorldWrite>,
+        pool: &mut FramePool,
     ) -> Result<()> {
-        let mut frames: Vec<usize> = vec![entry];
-        let mut pcs: Vec<usize> = vec![0usize];
         // Register ids are dense; size the root frame to an upper bound.
         let root_cap =
             functions[entry].instructions.len() + functions[entry].argument_count as usize + 1;
-        let mut stacks: Vec<Regs> = vec![Regs::new(root_cap)];
+        // The hot loop keeps the current frame's register file, program counter
+        // and instruction slice in locals. A `Vec<Regs>` indexed by call depth
+        // cost four bounds-checked indexes per instruction (frame id, pc,
+        // register file, and the register file again for the write); callers
+        // suspended by `CALL` live in `suspended` instead, so the steady-state
+        // instruction touches no frame-stack memory at all.
+        let mut regs = pool.take(root_cap);
+        let mut fi = entry;
+        let mut pc = 0usize;
+        let mut code: &[Instruction] = &functions[fi].instructions;
+        let mut suspended: Vec<Suspended> = Vec::new();
         loop {
-            let depth = frames.len();
-            let fi = frames[depth - 1];
-            let pc = pcs[depth - 1];
             // Fell off the end of a function: treat as an implicit `Return`.
-            if pc >= functions[fi].instructions.len() {
-                return self.pop_return(&mut frames, &mut pcs, &mut stacks, functions);
+            if pc >= code.len() {
+                match suspended.pop() {
+                    None => {
+                        pool.give(regs);
+                        return Ok(());
+                    }
+                    Some(frame) => {
+                        pool.give(std::mem::replace(&mut regs, frame.regs));
+                        fi = frame.fi;
+                        pc = frame.pc;
+                        code = &functions[fi].instructions;
+                    }
+                }
+                continue;
             }
-            let instruction = &functions[fi].instructions[pc];
+            let instruction = &code[pc];
             match instruction.opcode {
                 Opcode::Const => {
-                    stacks[depth - 1].insert(
+                    regs.insert(
                         instruction.result_id,
                         instruction
                             .constant
                             .ok_or(error(Status::EirInvalid, 15, 0))?,
                     );
-                    pcs[depth - 1] += 1;
+                    pc += 1;
                 }
                 Opcode::Call => {
                     let target_id = instruction.operands[0] as u64;
@@ -1569,156 +1643,161 @@ impl EirModule {
                         *index_of
                             .get(&target_id)
                             .ok_or(error(Status::EirInvalid, 32, pc))?;
-                    if depth + 1 > MAX_CALL_DEPTH {
+                    if suspended.len() + 1 > MAX_CALL_DEPTH {
                         return Err(error(Status::EirInvalid, 33, pc));
                     }
                     let callee_cap = functions[target].instructions.len()
                         + functions[target].argument_count as usize
                         + 1;
-                    let mut callee = Regs::new(callee_cap);
-                    {
-                        let cur = &stacks[depth - 1];
-                        for (slot, arg_id) in instruction.operands.iter().skip(1).enumerate() {
-                            callee.insert(
-                                (slot as u32) + 1,
-                                *cur.get(arg_id).ok_or(error(Status::EirInvalid, 34, pc))?,
-                            );
-                        }
+                    let mut callee = pool.take(callee_cap);
+                    for (slot, arg_id) in instruction.operands.iter().skip(1).enumerate() {
+                        callee.insert(
+                            (slot as u32) + 1,
+                            *regs.get(arg_id).ok_or(error(Status::EirInvalid, 34, pc))?,
+                        );
                     }
-                    pcs[depth - 1] += 1; // return address
-                    frames.push(target);
-                    pcs.push(0);
-                    stacks.push(callee);
+                    suspended.push(Suspended {
+                        fi,
+                        pc: pc + 1, // return address
+                        regs: std::mem::replace(&mut regs, callee),
+                    });
+                    fi = target;
+                    pc = 0;
+                    code = &functions[fi].instructions;
                 }
                 Opcode::Return => {
                     let ret = if let Some(vid) = instruction.operands.first() {
-                        stacks[depth - 1]
-                            .get(vid)
-                            .copied()
-                            .unwrap_or(Immediate::U64(0))
+                        regs.get(vid).copied().unwrap_or(Immediate::U64(0))
                     } else {
                         Immediate::U64(0)
                     };
-                    if depth == 1 {
+                    let Some(mut frame) = suspended.pop() else {
+                        pool.give(regs);
                         return Ok(()); // top-level entry done
-                    }
-                    frames.pop();
-                    pcs.pop();
-                    stacks.pop();
-                    let caller_fi = frames[depth - 2];
-                    let caller_pc = pcs[depth - 2] - 1; // the CALL instruction
-                    let caller_ins = &functions[caller_fi].instructions[caller_pc];
+                    };
+                    // `frame.pc` is the return address, one past the `CALL`.
+                    let caller_ins = &functions[frame.fi].instructions[frame.pc - 1];
                     if let Some(rid) = non_zero(caller_ins.result_id) {
-                        stacks[depth - 2].insert(rid, ret);
+                        frame.regs.insert(rid, ret);
                     }
+                    pool.give(std::mem::replace(&mut regs, frame.regs));
+                    fi = frame.fi;
+                    pc = frame.pc;
+                    code = &functions[fi].instructions;
                 }
                 Opcode::Br => {
                     let target = instruction.operands[0] as usize;
-                    pcs[depth - 1] = target;
+                    pc = target;
                 }
                 Opcode::CondBr => {
-                    let cond = stacks[depth - 1]
-                        .get(&instruction.operands[0])
-                        .copied()
-                        .ok_or(error(Status::EirInvalid, 16, 0))?;
-                    pcs[depth - 1] = if as_u64(cond) != 0 {
+                    let cond = regs.get(&instruction.operands[0]).copied().ok_or(error(
+                        Status::EirInvalid,
+                        16,
+                        0,
+                    ))?;
+                    pc = if as_u64(cond) != 0 {
                         instruction.operands[1] as usize
                     } else {
                         instruction.operands[2] as usize
                     };
                 }
-                Opcode::Trap | Opcode::Unreachable => return Ok(()),
-                Opcode::Add
-                | Opcode::Sub
-                | Opcode::Mul
-                | Opcode::Div
-                | Opcode::Rem
-                | Opcode::Eq
-                | Opcode::Ne
-                | Opcode::Lt
-                | Opcode::Le
-                | Opcode::Gt
-                | Opcode::Ge
-                | Opcode::Pow
-                | Opcode::Select => {
-                    let a = stacks[depth - 1]
-                        .get(&instruction.operands[0])
-                        .copied()
-                        .ok_or(error(Status::EirInvalid, 16, 0))?;
-                    let b = stacks[depth - 1]
-                        .get(&instruction.operands[1])
-                        .copied()
-                        .ok_or(error(Status::EirInvalid, 17, 0))?;
-                    let out = match instruction.opcode {
-                        Opcode::Add | Opcode::Sub | Opcode::Mul => arith(instruction.opcode, a, b)
-                            .ok_or(error(Status::EirInvalid, 18, 0))?,
-                        Opcode::Div | Opcode::Rem => divrem(instruction.opcode, a, b)
-                            .ok_or(error(Status::EirInvalid, 18, 0))?,
-                        Opcode::Pow => Immediate::F64(as_f64(a).powf(as_f64(b))),
-                        Opcode::Eq
-                        | Opcode::Ne
-                        | Opcode::Lt
-                        | Opcode::Le
-                        | Opcode::Gt
-                        | Opcode::Ge => compare(instruction.opcode, a, b).ok_or(error(
+                Opcode::Trap | Opcode::Unreachable => {
+                    // Abandons the whole tree: recycle every live frame so the
+                    // next entry starts from a warm pool.
+                    pool.give(regs);
+                    for frame in suspended.drain(..) {
+                        pool.give(frame.regs);
+                    }
+                    return Ok(());
+                }
+                Opcode::Add | Opcode::Sub | Opcode::Mul => {
+                    let (a, b) = binary_operands(&regs, instruction)?;
+                    let out =
+                        arith(instruction.opcode, a, b).ok_or(error(Status::EirInvalid, 18, 0))?;
+                    regs.insert(instruction.result_id, out);
+                    pc += 1;
+                }
+                Opcode::Div | Opcode::Rem => {
+                    let (a, b) = binary_operands(&regs, instruction)?;
+                    let out =
+                        divrem(instruction.opcode, a, b).ok_or(error(Status::EirInvalid, 18, 0))?;
+                    regs.insert(instruction.result_id, out);
+                    pc += 1;
+                }
+                Opcode::Pow => {
+                    let (a, b) = binary_operands(&regs, instruction)?;
+                    regs.insert(
+                        instruction.result_id,
+                        Immediate::F64(as_f64(a).powf(as_f64(b))),
+                    );
+                    pc += 1;
+                }
+                Opcode::Eq | Opcode::Ne | Opcode::Lt | Opcode::Le | Opcode::Gt | Opcode::Ge => {
+                    let (a, b) = binary_operands(&regs, instruction)?;
+                    let out = compare(instruction.opcode, a, b).ok_or(error(
+                        Status::EirInvalid,
+                        18,
+                        0,
+                    ))?;
+                    regs.insert(instruction.result_id, out);
+                    pc += 1;
+                }
+                Opcode::Select => {
+                    let (cond, b) = binary_operands(&regs, instruction)?;
+                    let out = if as_u64(cond) != 0 {
+                        b
+                    } else {
+                        regs.get(&instruction.operands[2]).copied().ok_or(error(
                             Status::EirInvalid,
-                            18,
+                            17,
                             0,
-                        ))?,
-                        Opcode::Select => {
-                            let cond = a;
-                            if as_u64(cond) != 0 {
-                                b
-                            } else {
-                                let c = stacks[depth - 1]
-                                    .get(&instruction.operands[2])
-                                    .copied()
-                                    .ok_or(error(Status::EirInvalid, 17, 0))?;
-                                c
-                            }
-                        }
-                        _ => unreachable!(),
+                        ))?
                     };
-                    stacks[depth - 1].insert(instruction.result_id, out);
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, out);
+                    pc += 1;
                 }
                 Opcode::I64ToF64 => {
-                    let a = stacks[depth - 1]
-                        .get(&instruction.operands[0])
-                        .copied()
-                        .ok_or(error(Status::EirInvalid, 16, 0))?;
+                    let a = regs.get(&instruction.operands[0]).copied().ok_or(error(
+                        Status::EirInvalid,
+                        16,
+                        0,
+                    ))?;
                     let out = Immediate::F64(as_i64(a) as f64);
-                    stacks[depth - 1].insert(instruction.result_id, out);
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, out);
+                    pc += 1;
                 }
                 Opcode::F64ToI64 => {
-                    let a = stacks[depth - 1]
-                        .get(&instruction.operands[0])
-                        .copied()
-                        .ok_or(error(Status::EirInvalid, 16, 0))?;
+                    let a = regs.get(&instruction.operands[0]).copied().ok_or(error(
+                        Status::EirInvalid,
+                        16,
+                        0,
+                    ))?;
                     let x = as_f64(a);
                     if !x.is_finite() {
                         return Err(error(Status::EirInvalid, 18, 0));
                     }
-                    stacks[depth - 1].insert(instruction.result_id, Immediate::I64(x as i64));
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, Immediate::I64(x as i64));
+                    pc += 1;
                 }
                 Opcode::Fma => {
-                    let a = stacks[depth - 1]
-                        .get(&instruction.operands[0])
-                        .copied()
-                        .ok_or(error(Status::EirInvalid, 16, 0))?;
-                    let b = stacks[depth - 1]
-                        .get(&instruction.operands[1])
-                        .copied()
-                        .ok_or(error(Status::EirInvalid, 17, 0))?;
-                    let c = stacks[depth - 1]
-                        .get(&instruction.operands[2])
-                        .copied()
-                        .ok_or(error(Status::EirInvalid, 18, 0))?;
+                    let a = regs.get(&instruction.operands[0]).copied().ok_or(error(
+                        Status::EirInvalid,
+                        16,
+                        0,
+                    ))?;
+                    let b = regs.get(&instruction.operands[1]).copied().ok_or(error(
+                        Status::EirInvalid,
+                        17,
+                        0,
+                    ))?;
+                    let c = regs.get(&instruction.operands[2]).copied().ok_or(error(
+                        Status::EirInvalid,
+                        18,
+                        0,
+                    ))?;
                     let out = Immediate::F64(as_f64(a) * as_f64(b) + as_f64(c));
-                    stacks[depth - 1].insert(instruction.result_id, out);
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, out);
+                    pc += 1;
                 }
                 Opcode::Sin
                 | Opcode::Cos
@@ -1738,10 +1817,11 @@ impl EirModule {
                 | Opcode::Asin
                 | Opcode::Acos
                 | Opcode::Atan => {
-                    let a = stacks[depth - 1]
-                        .get(&instruction.operands[0])
-                        .copied()
-                        .ok_or(error(Status::EirInvalid, 16, 0))?;
+                    let a = regs.get(&instruction.operands[0]).copied().ok_or(error(
+                        Status::EirInvalid,
+                        16,
+                        0,
+                    ))?;
                     let x = as_f64(a);
                     let out = match instruction.opcode {
                         Opcode::Sin => x.sin(),
@@ -1764,34 +1844,38 @@ impl EirModule {
                         Opcode::Atan => x.atan(),
                         _ => unreachable!(),
                     };
-                    stacks[depth - 1].insert(instruction.result_id, Immediate::F64(out));
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, Immediate::F64(out));
+                    pc += 1;
                 }
                 Opcode::Atan2 | Opcode::Hypot => {
-                    let a = stacks[depth - 1]
-                        .get(&instruction.operands[0])
-                        .copied()
-                        .ok_or(error(Status::EirInvalid, 16, 0))?;
-                    let b = stacks[depth - 1]
-                        .get(&instruction.operands[1])
-                        .copied()
-                        .ok_or(error(Status::EirInvalid, 17, 0))?;
+                    let a = regs.get(&instruction.operands[0]).copied().ok_or(error(
+                        Status::EirInvalid,
+                        16,
+                        0,
+                    ))?;
+                    let b = regs.get(&instruction.operands[1]).copied().ok_or(error(
+                        Status::EirInvalid,
+                        17,
+                        0,
+                    ))?;
                     let out = match instruction.opcode {
                         Opcode::Atan2 => as_f64(a).atan2(as_f64(b)),
                         _ => as_f64(a).hypot(as_f64(b)),
                     };
-                    stacks[depth - 1].insert(instruction.result_id, Immediate::F64(out));
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, Immediate::F64(out));
+                    pc += 1;
                 }
                 Opcode::Store => {
-                    let address = stacks[depth - 1]
-                        .get(&instruction.operands[0])
-                        .copied()
-                        .ok_or(error(Status::EirInvalid, 19, 0))?;
-                    let value = stacks[depth - 1]
-                        .get(&instruction.operands[1])
-                        .copied()
-                        .ok_or(error(Status::EirInvalid, 20, 0))?;
+                    let address = regs.get(&instruction.operands[0]).copied().ok_or(error(
+                        Status::EirInvalid,
+                        19,
+                        0,
+                    ))?;
+                    let value = regs.get(&instruction.operands[1]).copied().ok_or(error(
+                        Status::EirInvalid,
+                        20,
+                        0,
+                    ))?;
                     let component = component_from_addr(address);
                     writes.push(WorldWrite {
                         entity: 0,
@@ -1799,28 +1883,27 @@ impl EirModule {
                         offset: 0,
                         value: as_u64(value),
                     });
-                    pcs[depth - 1] += 1;
+                    pc += 1;
                 }
                 Opcode::ReadView => {
                     let target = instruction.target.ok_or(error(Status::EirInvalid, 23, 0))?;
                     let raw = rt.read_field(target)?;
-                    stacks[depth - 1]
-                        .insert(instruction.result_id, Immediate::F64(f64::from_bits(raw)));
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, Immediate::F64(f64::from_bits(raw)));
+                    pc += 1;
                 }
                 Opcode::ReadCommitted => {
                     let target = instruction.target.ok_or(error(Status::EirInvalid, 23, 0))?;
                     let raw = rt.read_committed_field(target)?;
-                    stacks[depth - 1]
-                        .insert(instruction.result_id, Immediate::F64(f64::from_bits(raw)));
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, Immediate::F64(f64::from_bits(raw)));
+                    pc += 1;
                 }
                 Opcode::WriteView => {
                     let target = instruction.target.ok_or(error(Status::EirInvalid, 24, 0))?;
-                    let value = stacks[depth - 1]
-                        .get(&instruction.operands[0])
-                        .copied()
-                        .ok_or(error(Status::EirInvalid, 25, 0))?;
+                    let value = regs.get(&instruction.operands[0]).copied().ok_or(error(
+                        Status::EirInvalid,
+                        25,
+                        0,
+                    ))?;
                     rt.write_field(target, as_u64(value));
                     writes.push(WorldWrite {
                         entity: target.entity,
@@ -1828,75 +1911,75 @@ impl EirModule {
                         offset: target.offset,
                         value: as_u64(value),
                     });
-                    pcs[depth - 1] += 1;
+                    pc += 1;
                 }
                 Opcode::NeighborCount => {
                     let target = instruction.target.ok_or(error(Status::EirInvalid, 23, 0))?;
                     let radius = f64::from_bits(as_u64(
-                        stacks[depth - 1]
-                            .get(&instruction.operands[0])
-                            .copied()
-                            .ok_or(error(Status::EirInvalid, 16, 0))?,
+                        regs.get(&instruction.operands[0]).copied().ok_or(error(
+                            Status::EirInvalid,
+                            16,
+                            0,
+                        ))?,
                     ));
                     let n = rt.query_neighbor_count(target.entity, radius)?;
-                    stacks[depth - 1].insert(instruction.result_id, Immediate::F64(n as f64));
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, Immediate::F64(n as f64));
+                    pc += 1;
                 }
                 Opcode::NearestDist => {
                     let target = instruction.target.ok_or(error(Status::EirInvalid, 23, 0))?;
                     let d = f64::from_bits(rt.query_nearest_dist(target.entity)?);
-                    stacks[depth - 1].insert(instruction.result_id, Immediate::F64(d));
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, Immediate::F64(d));
+                    pc += 1;
                 }
                 Opcode::Step => {
                     let s = env.step as f64;
-                    stacks[depth - 1].insert(instruction.result_id, Immediate::F64(s));
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, Immediate::F64(s));
+                    pc += 1;
                 }
                 Opcode::NeighborMean => {
                     let target = instruction.target.ok_or(error(Status::EirInvalid, 23, 0))?;
-                    let slot = as_f64(
-                        stacks[depth - 1]
-                            .get(&instruction.operands[0])
-                            .copied()
-                            .ok_or(error(Status::EirInvalid, 16, 0))?,
-                    ) as u32;
+                    let slot = as_f64(regs.get(&instruction.operands[0]).copied().ok_or(error(
+                        Status::EirInvalid,
+                        16,
+                        0,
+                    ))?) as u32;
                     let radius = f64::from_bits(as_u64(
-                        stacks[depth - 1]
-                            .get(&instruction.operands[1])
-                            .copied()
-                            .ok_or(error(Status::EirInvalid, 17, 0))?,
+                        regs.get(&instruction.operands[1]).copied().ok_or(error(
+                            Status::EirInvalid,
+                            17,
+                            0,
+                        ))?,
                     ));
                     let m = rt.query_neighbor_mean(target.entity, slot, radius)?;
-                    stacks[depth - 1].insert(instruction.result_id, Immediate::F64(m));
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, Immediate::F64(m));
+                    pc += 1;
                 }
                 Opcode::ScheduleEvent => {
-                    let gate = as_f64(
-                        stacks[depth - 1]
-                            .get(&instruction.operands[0])
-                            .copied()
-                            .ok_or(error(Status::EirInvalid, 16, 0))?,
-                    );
+                    let gate = as_f64(regs.get(&instruction.operands[0]).copied().ok_or(error(
+                        Status::EirInvalid,
+                        16,
+                        0,
+                    ))?);
                     if gate != 0.0 {
-                        let delay = as_f64(
-                            stacks[depth - 1]
-                                .get(&instruction.operands[1])
-                                .copied()
-                                .ok_or(error(Status::EirInvalid, 16, 0))?,
-                        );
-                        let kind = as_f64(
-                            stacks[depth - 1]
-                                .get(&instruction.operands[2])
-                                .copied()
-                                .ok_or(error(Status::EirInvalid, 17, 0))?,
-                        ) as u32;
-                        let payload = as_u64(
-                            stacks[depth - 1]
-                                .get(&instruction.operands[3])
-                                .copied()
-                                .ok_or(error(Status::EirInvalid, 18, 0))?,
-                        );
+                        let delay =
+                            as_f64(regs.get(&instruction.operands[1]).copied().ok_or(error(
+                                Status::EirInvalid,
+                                16,
+                                0,
+                            ))?);
+                        let kind =
+                            as_f64(regs.get(&instruction.operands[2]).copied().ok_or(error(
+                                Status::EirInvalid,
+                                17,
+                                0,
+                            ))?) as u32;
+                        let payload =
+                            as_u64(regs.get(&instruction.operands[3]).copied().ok_or(error(
+                                Status::EirInvalid,
+                                18,
+                                0,
+                            ))?);
                         let time = env.time + delay;
                         let seq = env.next_seq;
                         env.next_seq += 1;
@@ -1917,40 +2000,39 @@ impl EirModule {
                             },
                         );
                     }
-                    pcs[depth - 1] += 1;
+                    pc += 1;
                 }
                 Opcode::ScheduleEventAt => {
-                    let gate = as_f64(
-                        stacks[depth - 1]
-                            .get(&instruction.operands[0])
-                            .copied()
-                            .ok_or(error(Status::EirInvalid, 16, 0))?,
-                    );
+                    let gate = as_f64(regs.get(&instruction.operands[0]).copied().ok_or(error(
+                        Status::EirInvalid,
+                        16,
+                        0,
+                    ))?);
                     if gate != 0.0 {
-                        let delay = as_f64(
-                            stacks[depth - 1]
-                                .get(&instruction.operands[1])
-                                .copied()
-                                .ok_or(error(Status::EirInvalid, 16, 0))?,
-                        );
-                        let kind = as_f64(
-                            stacks[depth - 1]
-                                .get(&instruction.operands[2])
-                                .copied()
-                                .ok_or(error(Status::EirInvalid, 17, 0))?,
-                        ) as u32;
-                        let payload = as_u64(
-                            stacks[depth - 1]
-                                .get(&instruction.operands[3])
-                                .copied()
-                                .ok_or(error(Status::EirInvalid, 18, 0))?,
-                        );
-                        let priority = as_i64(
-                            stacks[depth - 1]
-                                .get(&instruction.operands[4])
-                                .copied()
-                                .ok_or(error(Status::EirInvalid, 19, 0))?,
-                        );
+                        let delay =
+                            as_f64(regs.get(&instruction.operands[1]).copied().ok_or(error(
+                                Status::EirInvalid,
+                                16,
+                                0,
+                            ))?);
+                        let kind =
+                            as_f64(regs.get(&instruction.operands[2]).copied().ok_or(error(
+                                Status::EirInvalid,
+                                17,
+                                0,
+                            ))?) as u32;
+                        let payload =
+                            as_u64(regs.get(&instruction.operands[3]).copied().ok_or(error(
+                                Status::EirInvalid,
+                                18,
+                                0,
+                            ))?);
+                        let priority =
+                            as_i64(regs.get(&instruction.operands[4]).copied().ok_or(error(
+                                Status::EirInvalid,
+                                19,
+                                0,
+                            ))?);
                         let time = env.time + delay;
                         let seq = env.next_seq;
                         env.next_seq += 1;
@@ -1968,29 +2050,27 @@ impl EirModule {
                             },
                         );
                     }
-                    pcs[depth - 1] += 1;
+                    pc += 1;
                 }
                 Opcode::FiredAt => {
-                    let t = as_f64(
-                        stacks[depth - 1]
-                            .get(&instruction.operands[0])
-                            .copied()
-                            .ok_or(error(Status::EirInvalid, 16, 0))?,
-                    );
+                    let t = as_f64(regs.get(&instruction.operands[0]).copied().ok_or(error(
+                        Status::EirInvalid,
+                        16,
+                        0,
+                    ))?);
                     let fired = env.time <= t && t < env.time + env.step_dt;
-                    stacks[depth - 1]
-                        .insert(instruction.result_id, Immediate::F64(fired as u8 as f64));
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, Immediate::F64(fired as u8 as f64));
+                    pc += 1;
                 }
                 Opcode::FiredEvery => {
-                    let period = as_f64(
-                        stacks[depth - 1]
-                            .get(&instruction.operands[0])
-                            .copied()
-                            .ok_or(error(Status::EirInvalid, 16, 0))?,
-                    );
+                    let period =
+                        as_f64(regs.get(&instruction.operands[0]).copied().ok_or(error(
+                            Status::EirInvalid,
+                            16,
+                            0,
+                        ))?);
                     let phase = match instruction.operands.get(1) {
-                        Some(op) => as_f64(stacks[depth - 1].get(op).copied().ok_or(error(
+                        Some(op) => as_f64(regs.get(op).copied().ok_or(error(
                             Status::EirInvalid,
                             17,
                             0,
@@ -2004,9 +2084,8 @@ impl EirModule {
                         let instant = phase + k * period;
                         instant >= env.time && instant < env.time + env.step_dt
                     };
-                    stacks[depth - 1]
-                        .insert(instruction.result_id, Immediate::F64(fired as u8 as f64));
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, Immediate::F64(fired as u8 as f64));
+                    pc += 1;
                 }
                 Opcode::NearestOffsetX | Opcode::NearestOffsetY | Opcode::NearestOffsetZ => {
                     let target = instruction.target.ok_or(error(Status::EirInvalid, 23, 0))?;
@@ -2016,16 +2095,15 @@ impl EirModule {
                         Opcode::NearestOffsetY => dy,
                         _ => dz,
                     };
-                    stacks[depth - 1].insert(instruction.result_id, Immediate::F64(v));
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, Immediate::F64(v));
+                    pc += 1;
                 }
                 Opcode::ReadEvent => {
-                    let kind = as_f64(
-                        stacks[depth - 1]
-                            .get(&instruction.operands[0])
-                            .copied()
-                            .ok_or(error(Status::EirInvalid, 16, 0))?,
-                    ) as u32;
+                    let kind = as_f64(regs.get(&instruction.operands[0]).copied().ok_or(error(
+                        Status::EirInvalid,
+                        16,
+                        0,
+                    ))?) as u32;
                     // Deterministic reverse scan: the most recent event of this
                     // kind emitted so far in this interpretation; 0.0 if none.
                     let payload = env
@@ -2035,28 +2113,28 @@ impl EirModule {
                         .find(|e| e.kind == kind)
                         .map(|e| f64::from_bits(e.payload))
                         .unwrap_or(0.0);
-                    stacks[depth - 1].insert(instruction.result_id, Immediate::F64(payload));
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, Immediate::F64(payload));
+                    pc += 1;
                 }
                 Opcode::EventCount => {
-                    stacks[depth - 1].insert(
+                    regs.insert(
                         instruction.result_id,
                         Immediate::F64(env.queue.len() as f64),
                     );
-                    pcs[depth - 1] += 1;
+                    pc += 1;
                 }
                 Opcode::NextEventTime => {
                     // `f64::MAX` (not `+inf`) when empty: a finite sentinel, so
                     // storing it in a state slot does not trip the detail-88
                     // non-finite check (matching `NearestDist`).
                     let t = env.queue.first().map(|e| e.time).unwrap_or(f64::MAX);
-                    stacks[depth - 1].insert(instruction.result_id, Immediate::F64(t));
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, Immediate::F64(t));
+                    pc += 1;
                 }
                 Opcode::NextEventKind => {
                     let k = env.queue.first().map(|e| e.kind).unwrap_or(0) as f64;
-                    stacks[depth - 1].insert(instruction.result_id, Immediate::F64(k));
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, Immediate::F64(k));
+                    pc += 1;
                 }
                 Opcode::NextEventPayload => {
                     let p = env
@@ -2064,25 +2142,25 @@ impl EirModule {
                         .first()
                         .map(|e| f64::from_bits(e.payload))
                         .unwrap_or(0.0);
-                    stacks[depth - 1].insert(instruction.result_id, Immediate::F64(p));
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, Immediate::F64(p));
+                    pc += 1;
                 }
                 Opcode::NextEventPriority => {
                     let pr = env.queue.first().map(|e| e.priority).unwrap_or(0) as f64;
-                    stacks[depth - 1].insert(instruction.result_id, Immediate::F64(pr));
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, Immediate::F64(pr));
+                    pc += 1;
                 }
                 Opcode::SeizeResource => {
                     let rid = match instruction.constant {
                         Some(Immediate::U64(id)) => id,
                         _ => return Err(error(Status::EirInvalid, 23, 0)),
                     };
-                    let capacity = as_i64(
-                        stacks[depth - 1]
-                            .get(&instruction.operands[0])
-                            .copied()
-                            .ok_or(error(Status::EirInvalid, 16, 0))?,
-                    );
+                    let capacity =
+                        as_i64(regs.get(&instruction.operands[0]).copied().ok_or(error(
+                            Status::EirInvalid,
+                            16,
+                            0,
+                        ))?);
                     // The first seize fixes the capacity (the declaration
                     // value); later seizes reuse it, so a caller cannot widen
                     // a resource mid-run by passing a larger number.
@@ -2095,8 +2173,8 @@ impl EirModule {
                         entry.busy += 1;
                     }
                     let r = if acquired { 1.0 } else { 0.0 };
-                    stacks[depth - 1].insert(instruction.result_id, Immediate::F64(r));
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, Immediate::F64(r));
+                    pc += 1;
                 }
                 Opcode::ReleaseResource => {
                     let rid = match instruction.constant {
@@ -2112,8 +2190,8 @@ impl EirModule {
                         }
                         None => 0,
                     };
-                    stacks[depth - 1].insert(instruction.result_id, Immediate::F64(busy as f64));
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, Immediate::F64(busy as f64));
+                    pc += 1;
                 }
                 Opcode::ResourceBusy => {
                     let rid = match instruction.constant {
@@ -2121,8 +2199,8 @@ impl EirModule {
                         _ => return Err(error(Status::EirInvalid, 23, 0)),
                     };
                     let busy = env.resources.get(&rid).map(|r| r.busy).unwrap_or(0);
-                    stacks[depth - 1].insert(instruction.result_id, Immediate::F64(busy as f64));
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, Immediate::F64(busy as f64));
+                    pc += 1;
                 }
                 Opcode::ResourceCapacity => {
                     let rid = match instruction.constant {
@@ -2130,23 +2208,22 @@ impl EirModule {
                         _ => return Err(error(Status::EirInvalid, 23, 0)),
                     };
                     let capacity = env.resources.get(&rid).map(|r| r.capacity).unwrap_or(0);
-                    stacks[depth - 1]
-                        .insert(instruction.result_id, Immediate::F64(capacity as f64));
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, Immediate::F64(capacity as f64));
+                    pc += 1;
                 }
                 Opcode::SetTimeScale => {
                     // RFC-0049: operand 0 = the requested scale; applies from the
                     // next step. The applied (clamped / retained) value is the
                     // result, so a rejected request is observable.
-                    let requested = as_f64(
-                        stacks[depth - 1]
-                            .get(&instruction.operands[0])
-                            .copied()
-                            .ok_or(error(Status::EirInvalid, 16, 0))?,
-                    );
+                    let requested =
+                        as_f64(regs.get(&instruction.operands[0]).copied().ok_or(error(
+                            Status::EirInvalid,
+                            16,
+                            0,
+                        ))?);
                     let applied = env.set_time_scale(requested);
-                    stacks[depth - 1].insert(instruction.result_id, Immediate::F64(applied));
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, Immediate::F64(applied));
+                    pc += 1;
                 }
                 Opcode::PopEvent => {
                     let p = env
@@ -2157,19 +2234,18 @@ impl EirModule {
                     if !env.queue.is_empty() {
                         env.queue.remove(0);
                     }
-                    stacks[depth - 1].insert(instruction.result_id, Immediate::F64(p));
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, Immediate::F64(p));
+                    pc += 1;
                 }
                 Opcode::EventSeenCount => {
-                    let kind = as_f64(
-                        stacks[depth - 1]
-                            .get(&instruction.operands[0])
-                            .copied()
-                            .ok_or(error(Status::EirInvalid, 16, 0))?,
-                    ) as u32;
+                    let kind = as_f64(regs.get(&instruction.operands[0]).copied().ok_or(error(
+                        Status::EirInvalid,
+                        16,
+                        0,
+                    ))?) as u32;
                     let n = env.events.iter().filter(|e| e.kind == kind).count() as f64;
-                    stacks[depth - 1].insert(instruction.result_id, Immediate::F64(n));
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, Immediate::F64(n));
+                    pc += 1;
                 }
                 Opcode::HistRead => {
                     let site = match instruction.constant {
@@ -2177,22 +2253,22 @@ impl EirModule {
                         _ => return Err(error(Status::EirInvalid, 23, 0)),
                     };
                     let v = env.hist.get(&site).copied().unwrap_or(0.0);
-                    stacks[depth - 1].insert(instruction.result_id, Immediate::F64(v));
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, Immediate::F64(v));
+                    pc += 1;
                 }
                 Opcode::HistWrite => {
                     let site = match instruction.constant {
                         Some(Immediate::U64(site)) => site,
                         _ => return Err(error(Status::EirInvalid, 23, 0)),
                     };
-                    let value = as_f64(
-                        stacks[depth - 1]
-                            .get(&instruction.operands[0])
-                            .copied()
-                            .ok_or(error(Status::EirInvalid, 17, 0))?,
-                    );
+                    let value =
+                        as_f64(regs.get(&instruction.operands[0]).copied().ok_or(error(
+                            Status::EirInvalid,
+                            17,
+                            0,
+                        ))?);
                     env.hist.insert(site, value);
-                    pcs[depth - 1] += 1;
+                    pc += 1;
                 }
                 Opcode::HistHas => {
                     let site = match instruction.constant {
@@ -2204,35 +2280,32 @@ impl EirModule {
                     } else {
                         0.0
                     };
-                    stacks[depth - 1].insert(instruction.result_id, Immediate::F64(has));
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, Immediate::F64(has));
+                    pc += 1;
                 }
                 // RFC-0048 zero-crossing detection. Semantics are exact and
                 // pure: the operands are compared with no epsilon. A crossing
                 // timestamps the site for `LastCross`; NaN operands fail the
                 // step (matches the language's NaN rejection elsewhere).
                 Opcode::CrossDown | Opcode::RiseEdge | Opcode::FallEdge => {
-                    let prev = as_f64(
-                        stacks[depth - 1]
-                            .get(&instruction.operands[0])
-                            .copied()
-                            .ok_or(error(Status::EirInvalid, 16, 0))?,
-                    );
-                    let cur = as_f64(
-                        stacks[depth - 1]
-                            .get(&instruction.operands[1])
-                            .copied()
-                            .ok_or(error(Status::EirInvalid, 17, 0))?,
-                    );
+                    let prev = as_f64(regs.get(&instruction.operands[0]).copied().ok_or(error(
+                        Status::EirInvalid,
+                        16,
+                        0,
+                    ))?);
+                    let cur = as_f64(regs.get(&instruction.operands[1]).copied().ok_or(error(
+                        Status::EirInvalid,
+                        17,
+                        0,
+                    ))?);
                     if prev.is_nan() || cur.is_nan() {
                         return Err(error(Status::EirInvalid, 18, 0));
                     }
-                    let has = as_f64(
-                        stacks[depth - 1]
-                            .get(&instruction.operands[2])
-                            .copied()
-                            .ok_or(error(Status::EirInvalid, 18, 0))?,
-                    );
+                    let has = as_f64(regs.get(&instruction.operands[2]).copied().ok_or(error(
+                        Status::EirInvalid,
+                        18,
+                        0,
+                    ))?);
                     let fired = has != 0.0
                         && match instruction.opcode {
                             Opcode::CrossDown => {
@@ -2246,9 +2319,8 @@ impl EirModule {
                             env.cross_time.insert(site, env.time);
                         }
                     }
-                    stacks[depth - 1]
-                        .insert(instruction.result_id, Immediate::F64(fired as u8 as f64));
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, Immediate::F64(fired as u8 as f64));
+                    pc += 1;
                 }
                 Opcode::LastCross => {
                     let site = match instruction.constant {
@@ -2256,66 +2328,61 @@ impl EirModule {
                         _ => return Err(error(Status::EirInvalid, 23, 0)),
                     };
                     let t = env.cross_time.get(&site).copied().unwrap_or(0.0);
-                    stacks[depth - 1].insert(instruction.result_id, Immediate::F64(t));
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, Immediate::F64(t));
+                    pc += 1;
                 }
                 Opcode::BoundsCheck => {
-                    let idx = as_f64(
-                        stacks[depth - 1]
-                            .get(&instruction.operands[0])
-                            .copied()
-                            .ok_or(error(Status::EirInvalid, 16, 0))?,
-                    );
-                    let base = as_f64(
-                        stacks[depth - 1]
-                            .get(&instruction.operands[1])
-                            .copied()
-                            .ok_or(error(Status::EirInvalid, 17, 0))?,
-                    );
-                    let len = as_f64(
-                        stacks[depth - 1]
-                            .get(&instruction.operands[2])
-                            .copied()
-                            .ok_or(error(Status::EirInvalid, 18, 0))?,
-                    );
+                    let idx = as_f64(regs.get(&instruction.operands[0]).copied().ok_or(error(
+                        Status::EirInvalid,
+                        16,
+                        0,
+                    ))?);
+                    let base = as_f64(regs.get(&instruction.operands[1]).copied().ok_or(error(
+                        Status::EirInvalid,
+                        17,
+                        0,
+                    ))?);
+                    let len = as_f64(regs.get(&instruction.operands[2]).copied().ok_or(error(
+                        Status::EirInvalid,
+                        18,
+                        0,
+                    ))?);
                     // A non-finite or fractional index, or one outside the
                     // array's `[0, len)`, is a load-class trap (detail 18).
                     if !idx.is_finite() || idx.fract() != 0.0 || idx < 0.0 || idx >= len {
                         return Err(error(Status::EirInvalid, 18, pc));
                     }
-                    stacks[depth - 1].insert(instruction.result_id, Immediate::F64(base + idx));
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, Immediate::F64(base + idx));
+                    pc += 1;
                 }
                 Opcode::ReadSlotDyn => {
                     let target = instruction.target.ok_or(error(Status::EirInvalid, 23, 0))?;
-                    let idx = as_f64(
-                        stacks[depth - 1]
-                            .get(&instruction.operands[0])
-                            .copied()
-                            .ok_or(error(Status::EirInvalid, 16, 0))?,
-                    ) as u64;
+                    let idx = as_f64(regs.get(&instruction.operands[0]).copied().ok_or(error(
+                        Status::EirInvalid,
+                        16,
+                        0,
+                    ))?) as u64;
                     let dyn_target = ComponentRef {
                         entity: target.entity,
                         component: target.component,
                         offset: (idx as u32).wrapping_mul(STATE_SLOT_STRIDE),
                     };
                     let raw = rt.read_field(dyn_target)?;
-                    stacks[depth - 1]
-                        .insert(instruction.result_id, Immediate::F64(f64::from_bits(raw)));
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, Immediate::F64(f64::from_bits(raw)));
+                    pc += 1;
                 }
                 Opcode::WriteSlotDyn => {
                     let target = instruction.target.ok_or(error(Status::EirInvalid, 24, 0))?;
-                    let idx = as_f64(
-                        stacks[depth - 1]
-                            .get(&instruction.operands[0])
-                            .copied()
-                            .ok_or(error(Status::EirInvalid, 16, 0))?,
-                    ) as u64;
-                    let value = stacks[depth - 1]
-                        .get(&instruction.operands[1])
-                        .copied()
-                        .ok_or(error(Status::EirInvalid, 17, 0))?;
+                    let idx = as_f64(regs.get(&instruction.operands[0]).copied().ok_or(error(
+                        Status::EirInvalid,
+                        16,
+                        0,
+                    ))?) as u64;
+                    let value = regs.get(&instruction.operands[1]).copied().ok_or(error(
+                        Status::EirInvalid,
+                        17,
+                        0,
+                    ))?;
                     let dyn_target = ComponentRef {
                         entity: target.entity,
                         component: target.component,
@@ -2328,24 +2395,22 @@ impl EirModule {
                         offset: dyn_target.offset,
                         value: as_u64(value),
                     });
-                    pcs[depth - 1] += 1;
+                    pc += 1;
                 }
                 Opcode::ReadFieldCell | Opcode::WriteFieldCell | Opcode::FieldLaplacian => {
                     // Grid field access: the field's width rides in the
                     // target's offset; the linear cell index is i + j·width.
                     let target = instruction.target.ok_or(error(Status::EirInvalid, 23, 0))?;
-                    let i = as_f64(
-                        stacks[depth - 1]
-                            .get(&instruction.operands[0])
-                            .copied()
-                            .ok_or(error(Status::EirInvalid, 16, 0))?,
-                    );
-                    let j = as_f64(
-                        stacks[depth - 1]
-                            .get(&instruction.operands[1])
-                            .copied()
-                            .ok_or(error(Status::EirInvalid, 16, 0))?,
-                    );
+                    let i = as_f64(regs.get(&instruction.operands[0]).copied().ok_or(error(
+                        Status::EirInvalid,
+                        16,
+                        0,
+                    ))?);
+                    let j = as_f64(regs.get(&instruction.operands[1]).copied().ok_or(error(
+                        Status::EirInvalid,
+                        16,
+                        0,
+                    ))?);
                     let width = target.offset as f64;
                     let linear = i + j * width;
                     let cell = ComponentRef {
@@ -2355,7 +2420,7 @@ impl EirModule {
                     };
                     match instruction.opcode {
                         Opcode::WriteFieldCell => {
-                            let value = stacks[depth - 1]
+                            let value = regs
                                 .get(&instruction.operands[2])
                                 .copied()
                                 .ok_or(error(Status::EirInvalid, 17, 0))?;
@@ -2369,15 +2434,14 @@ impl EirModule {
                         }
                         Opcode::FieldLaplacian => {
                             let v = rt.field_laplacian(target.component, i, j, width)?;
-                            stacks[depth - 1].insert(instruction.result_id, Immediate::F64(v));
+                            regs.insert(instruction.result_id, Immediate::F64(v));
                         }
                         _ => {
                             let raw = rt.read_field(cell)?;
-                            stacks[depth - 1]
-                                .insert(instruction.result_id, Immediate::F64(f64::from_bits(raw)));
+                            regs.insert(instruction.result_id, Immediate::F64(f64::from_bits(raw)));
                         }
                     }
-                    pcs[depth - 1] += 1;
+                    pc += 1;
                 }
                 Opcode::FieldDiffuse | Opcode::FieldWave | Opcode::FieldPoisson => {
                     // RFC-0037: the whole grid sweep runs in the runtime; the
@@ -2387,10 +2451,11 @@ impl EirModule {
                     // cannot fit an operand).
                     let target = instruction.target.ok_or(error(Status::EirInvalid, 23, 0))?;
                     let operand = |k: usize| -> Result<Immediate> {
-                        stacks[depth - 1]
-                            .get(&instruction.operands[k])
-                            .copied()
-                            .ok_or(error(Status::EirInvalid, 16, 0))
+                        regs.get(&instruction.operands[k]).copied().ok_or(error(
+                            Status::EirInvalid,
+                            16,
+                            0,
+                        ))
                     };
                     match instruction.opcode {
                         Opcode::FieldDiffuse => {
@@ -2428,15 +2493,16 @@ impl EirModule {
                             )?;
                         }
                     }
-                    pcs[depth - 1] += 1;
+                    pc += 1;
                 }
                 Opcode::FindFreeSlot => {
                     // RFC-0038: pool scan (base entity id in four limbs, count).
                     let operand = |k: usize| -> Result<Immediate> {
-                        stacks[depth - 1]
-                            .get(&instruction.operands[k])
-                            .copied()
-                            .ok_or(error(Status::EirInvalid, 16, 0))
+                        regs.get(&instruction.operands[k]).copied().ok_or(error(
+                            Status::EirInvalid,
+                            16,
+                            0,
+                        ))
                     };
                     let base = u128_from_limbs(
                         as_u64(operand(0)?),
@@ -2446,18 +2512,19 @@ impl EirModule {
                     );
                     let count = as_u64(operand(4)?) as u32;
                     let slot = rt.find_free_slot(base, count)?;
-                    stacks[depth - 1].insert(instruction.result_id, Immediate::F64(slot));
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, Immediate::F64(slot));
+                    pc += 1;
                 }
                 Opcode::SpawnInto => {
                     // RFC-0038: pool spawn (base in four limbs, count); target
                     // carries the caller entity. The runtime emits the writes.
                     let target = instruction.target.ok_or(error(Status::EirInvalid, 23, 0))?;
                     let operand = |k: usize| -> Result<Immediate> {
-                        stacks[depth - 1]
-                            .get(&instruction.operands[k])
-                            .copied()
-                            .ok_or(error(Status::EirInvalid, 16, 0))
+                        regs.get(&instruction.operands[k]).copied().ok_or(error(
+                            Status::EirInvalid,
+                            16,
+                            0,
+                        ))
                     };
                     let base = u128_from_limbs(
                         as_u64(operand(0)?),
@@ -2468,15 +2535,16 @@ impl EirModule {
                     let count = as_u64(operand(4)?) as u32;
                     let (slot, mut new_writes) = rt.spawn_into(base, count, target.entity)?;
                     writes.append(&mut new_writes);
-                    stacks[depth - 1].insert(instruction.result_id, Immediate::F64(slot));
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, Immediate::F64(slot));
+                    pc += 1;
                 }
                 Opcode::Atomic => {
                     let target = instruction.target.ok_or(error(Status::EirInvalid, 35, 0))?;
-                    let rhs = stacks[depth - 1]
-                        .get(&instruction.operands[0])
-                        .copied()
-                        .ok_or(error(Status::EirInvalid, 16, 0))?;
+                    let rhs = regs.get(&instruction.operands[0]).copied().ok_or(error(
+                        Status::EirInvalid,
+                        16,
+                        0,
+                    ))?;
                     let old = rt.read_field(target)?;
                     let sum = as_u64(rhs).wrapping_add(old);
                     rt.write_field(target, sum);
@@ -2486,43 +2554,42 @@ impl EirModule {
                         offset: target.offset,
                         value: sum,
                     });
-                    stacks[depth - 1].insert(instruction.result_id, Immediate::U64(old));
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, Immediate::U64(old));
+                    pc += 1;
                 }
                 Opcode::EmitEvent => {
                     // The kind is a numeric value (not an F64 bit pattern);
                     // otherwise every integer kind collapses to 0.
-                    let kind = as_f64(
-                        stacks[depth - 1]
-                            .get(&instruction.operands[0])
-                            .copied()
-                            .ok_or(error(Status::EirInvalid, 36, 0))?,
-                    ) as u32;
-                    let payload = as_u64(
-                        stacks[depth - 1]
-                            .get(&instruction.operands[1])
-                            .copied()
-                            .ok_or(error(Status::EirInvalid, 36, 0))?,
-                    );
+                    let kind = as_f64(regs.get(&instruction.operands[0]).copied().ok_or(error(
+                        Status::EirInvalid,
+                        36,
+                        0,
+                    ))?) as u32;
+                    let payload =
+                        as_u64(regs.get(&instruction.operands[1]).copied().ok_or(error(
+                            Status::EirInvalid,
+                            36,
+                            0,
+                        ))?);
                     let seq = env.next_seq;
                     env.next_seq += 1;
                     env.events.push(EmittedEvent { kind, payload, seq });
-                    pcs[depth - 1] += 1;
+                    pc += 1;
                 }
                 Opcode::Time => {
-                    stacks[depth - 1].insert(instruction.result_id, Immediate::F64(env.time));
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, Immediate::F64(env.time));
+                    pc += 1;
                 }
                 Opcode::Random => {
-                    stacks[depth - 1]
-                        .insert(instruction.result_id, Immediate::F64(env.rng.next_f64()));
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, Immediate::F64(env.rng.next_f64()));
+                    pc += 1;
                 }
                 Opcode::Print => {
-                    let v = stacks[depth - 1]
-                        .get(&instruction.operands[0])
-                        .copied()
-                        .ok_or(error(Status::EirInvalid, 16, 0))?;
+                    let v = regs.get(&instruction.operands[0]).copied().ok_or(error(
+                        Status::EirInvalid,
+                        16,
+                        0,
+                    ))?;
                     let x = as_f64(v);
                     // `log` is a debugging side-channel that persists across
                     // steps; cap it so a program that prints every step cannot
@@ -2532,45 +2599,27 @@ impl EirModule {
                         env.log.drain(0..drop);
                     }
                     env.log.push(format!("{x}"));
-                    stacks[depth - 1].insert(instruction.result_id, Immediate::F64(x));
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, Immediate::F64(x));
+                    pc += 1;
                 }
                 Opcode::Io => {
-                    stacks[depth - 1].insert(instruction.result_id, Immediate::U64(0));
-                    pcs[depth - 1] += 1;
+                    regs.insert(instruction.result_id, Immediate::U64(0));
+                    pc += 1;
                 }
                 Opcode::Load => {
-                    let address = stacks[depth - 1]
-                        .get(&instruction.operands[0])
-                        .copied()
-                        .ok_or(error(Status::EirInvalid, 21, 0))?;
-                    stacks[depth - 1]
-                        .insert(instruction.result_id, Immediate::U64(as_u64(address)));
-                    pcs[depth - 1] += 1;
+                    let address = regs.get(&instruction.operands[0]).copied().ok_or(error(
+                        Status::EirInvalid,
+                        21,
+                        0,
+                    ))?;
+                    regs.insert(instruction.result_id, Immediate::U64(as_u64(address)));
+                    pc += 1;
                 }
                 Opcode::Nop => {
-                    pcs[depth - 1] += 1;
+                    pc += 1;
                 }
             }
         }
-    }
-
-    /// Pops one call frame (used when a function falls off its end).
-    fn pop_return(
-        &self,
-        frames: &mut Vec<usize>,
-        pcs: &mut Vec<usize>,
-        stacks: &mut Vec<Regs>,
-        functions: &[Function],
-    ) -> Result<()> {
-        if frames.len() == 1 {
-            return Ok(());
-        }
-        frames.pop();
-        pcs.pop();
-        stacks.pop();
-        let _ = functions;
-        Ok(())
     }
 
     /// RFC-0021 binary module: envelope, directory, REQUIRED TYPES + FUNCTIONS
@@ -3091,11 +3140,18 @@ impl EirModule {
 /// Folds instructions whose operands are compile-time constants into a single
 /// `Const` (IEEE results are identical to the runtime op).
 fn fold_constants(ins: &mut [Instruction]) {
-    let mut vals: std::collections::HashMap<u32, Immediate> = Default::default();
+    // Register ids are dense and small, so a flat table (`id -> known constant`)
+    // replaces the per-definition `HashMap` node allocation that dominated this
+    // pass on large unrolled kernels. Ids past the table are simply unknown.
+    let mut cap = 1usize;
+    for i in ins.iter() {
+        cap = cap.max(i.result_id as usize + 1);
+    }
+    let mut vals: Vec<Option<Immediate>> = vec![None; cap];
     for i in ins.iter_mut() {
         if i.opcode == Opcode::Const {
             if let (Some(c), true) = (i.constant, i.result_id != 0) {
-                vals.insert(i.result_id, c);
+                vals[i.result_id as usize] = Some(c);
             }
             continue;
         }
@@ -3113,18 +3169,19 @@ fn fold_constants(ins: &mut [Instruction]) {
                 constant: Some(c),
                 target: None,
             };
-            vals.insert(rid, c);
+            vals[rid as usize] = Some(c);
         }
     }
 }
 
 /// Evaluates a pure numeric instruction over known-constant operands.
-fn eval_const(
-    i: &Instruction,
-    vals: &std::collections::HashMap<u32, Immediate>,
-) -> Option<Immediate> {
+fn eval_const(i: &Instruction, vals: &[Option<Immediate>]) -> Option<Immediate> {
     let op = i.opcode;
-    let arg = |k: usize| -> Option<Immediate> { vals.get(&i.operands.get(k).copied()?).copied() };
+    let arg = |k: usize| -> Option<Immediate> {
+        vals.get(i.operands.get(k).copied()? as usize)
+            .copied()
+            .flatten()
+    };
     match op {
         Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div | Opcode::Rem => {
             let a = arg(0)?;
@@ -3201,18 +3258,29 @@ fn eval_const(
 /// neutralising the now-dead `Mul`. Only f64 arithmetic is fused (integer math
 /// stays as-is), and only when the `Mul` result has exactly one use.
 fn fuse_fma(ins: &mut [Instruction]) {
-    let mut uses: std::collections::HashMap<u32, usize> = Default::default();
+    // Dense tables indexed by register id (ids are small and contiguous), so
+    // the use counts and the `Mul` index cost one allocation each instead of a
+    // hash node per entry. Only value ids are indexed: an `Add`'s operands are
+    // always SSA values, while branch/call targets (instruction and function
+    // ids) are never looked up here, so counting them would only inflate the
+    // table.
+    let mut cap = 1usize;
     for i in ins.iter() {
+        cap = cap.max(i.result_id as usize + 1);
+    }
+    let mut uses: Vec<u32> = vec![0u32; cap];
+    let mut mul_idx: Vec<u32> = vec![0u32; cap];
+    for (k, i) in ins.iter().enumerate() {
         for &o in &i.operands {
-            *uses.entry(o).or_default() += 1;
+            let o = o as usize;
+            if o < cap {
+                uses[o] += 1;
+            }
+        }
+        if i.opcode == Opcode::Mul && i.result_id != 0 {
+            mul_idx[i.result_id as usize] = k as u32 + 1;
         }
     }
-    let mul_idx: std::collections::HashMap<u32, usize> = ins
-        .iter()
-        .enumerate()
-        .filter(|(_, i)| i.opcode == Opcode::Mul && i.result_id != 0)
-        .map(|(k, i)| (i.result_id, k))
-        .collect();
     for k in 0..ins.len() {
         if ins[k].opcode != Opcode::Add || ins[k].operands.len() != 2 {
             continue;
@@ -3222,11 +3290,12 @@ fn fuse_fma(ins: &mut [Instruction]) {
         }
         let (ra, rb) = (ins[k].operands[0], ins[k].operands[1]);
         for (want, other) in [(ra, rb), (rb, ra)] {
-            if uses.get(&want).copied() != Some(1) {
+            if uses.get(want as usize).copied() != Some(1) {
                 continue;
             }
-            let Some(&mk) = mul_idx.get(&want) else {
-                continue;
+            let mk = match mul_idx.get(want as usize) {
+                Some(&m) if m != 0 => m as usize - 1,
+                _ => continue,
             };
             if mk == k || infer_instruction_type(&ins[mk]) != Some(ValueType::F64) {
                 continue;
@@ -3256,6 +3325,20 @@ fn fuse_fma(ins: &mut [Instruction]) {
             break;
         }
     }
+}
+
+/// Fetches the two operands of a binary instruction, preserving the
+/// interpreter's per-operand error details (16 for operand 0, 17 for operand 1).
+#[inline]
+fn binary_operands(regs: &Regs, instruction: &Instruction) -> Result<(Immediate, Immediate)> {
+    Ok((
+        regs.get(&instruction.operands[0])
+            .copied()
+            .ok_or(error(Status::EirInvalid, 16, 0))?,
+        regs.get(&instruction.operands[1])
+            .copied()
+            .ok_or(error(Status::EirInvalid, 17, 0))?,
+    ))
 }
 
 fn arith(op: Opcode, a: Immediate, b: Immediate) -> Option<Immediate> {

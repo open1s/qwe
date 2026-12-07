@@ -162,8 +162,12 @@ impl CpuJit {
         profile: Hash256,
         assumptions: Vec<JitAssumption>,
     ) -> Result<CompiledCode> {
+        // `validate` is the RFC-0021 gate and already runs the block/dominance
+        // verifier per function (`validate_function` ends in
+        // `verify_dominance_with_args` over the same blocks
+        // `verify_linear_dominance` builds), so a second explicit dominance
+        // pass over an unchanged module is provably redundant.
         module.validate(false)?;
-        module.verify_linear_dominance()?;
         let key = CodeCacheKey {
             module_hash: module.module_hash,
             target,

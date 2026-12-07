@@ -16,7 +16,6 @@ use pest::Parser;
 #[grammar = "src/lang.pest"]
 struct LangParser;
 
-
 /// Reads a `value` pair: a single number, or a fraction `a / b`.
 pub(crate) fn parse_value(pair: Pair<'_, Rule>) -> f64 {
     let nums: Vec<f64> = pair
@@ -2556,8 +2555,7 @@ pub fn parse(source: &str) -> Result<ParsedProgram> {
                                         i += 1;
                                     }
                                     Rule::call => {
-                                        let (cname, cargs) =
-                                            parse_call_parts(children[i].clone())?;
+                                        let (cname, cargs) = parse_call_parts(children[i].clone())?;
                                         stmts.push(UpdateStmt::Call {
                                             name: cname,
                                             args: cargs,

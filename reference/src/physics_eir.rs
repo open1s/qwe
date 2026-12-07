@@ -240,15 +240,130 @@ impl CanonicalIds {
     }
 }
 
+/// A fast, non-cryptographic hasher for the runtime's hot key maps.
+///
+/// `read_committed_field` hashes the 36-byte `(entity, component, offset)` read
+/// key on every cross-body field read — tens of thousands of times per nbody
+/// step — and the standard library's SipHash costs more than the rest of the
+/// lookup put together. This is the multiply-rotate scheme (`FxHash`): one
+/// rotate, one xor and one multiply per 8-byte word.
+///
+/// It is not collision-resistant against adversarial keys. That is acceptable
+/// here and only here: these maps are keyed by component ids and byte offsets
+/// the compiled program itself produced, never by remote input, and nothing
+/// iterates them in an order that reaches program output (only `get`, `insert`,
+/// `extend`, `take` and `is_empty` are used), so the map's bucket order cannot
+/// change a simulation result.
+#[derive(Default, Clone, Copy)]
+struct FxHasher {
+    hash: u64,
+}
+
+/// Odd multiplier with good bit diffusion (the `FxHash`/`rustc-hash` constant).
+const FX_MULT: u64 = 0x517c_c1b7_2722_0a95;
+
+impl FxHasher {
+    #[inline]
+    fn word(&mut self, w: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ w).wrapping_mul(FX_MULT);
+    }
+}
+
+impl std::hash::Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        // Each field of the key tuple is written separately, so the common case
+        // is a short slice; handle the 8-byte words then the tail.
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            self.word(u64::from_le_bytes(c.try_into().expect("8-byte chunk")));
+        }
+        let rest = chunks.remainder();
+        if !rest.is_empty() {
+            let mut buf = [0u8; 8];
+            buf[..rest.len()].copy_from_slice(rest);
+            self.word(u64::from_le_bytes(buf));
+        }
+    }
+    #[inline]
+    fn write_u128(&mut self, v: u128) {
+        self.word(v as u64);
+        self.word((v >> 64) as u64);
+    }
+    #[inline]
+    fn write_u32(&mut self, v: u32) {
+        self.word(u64::from(v));
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+}
+
+/// `BuildHasher` for [`FxHasher`]: a fixed seed, so a map's layout depends only
+/// on its keys (reproducible across runs and processes).
+#[derive(Default, Clone, Copy)]
+struct FxBuildHasher;
+
+impl std::hash::BuildHasher for FxBuildHasher {
+    type Hasher = FxHasher;
+    #[inline]
+    fn build_hasher(&self) -> FxHasher {
+        FxHasher::default()
+    }
+}
+
+/// The read/write overlay key: entity id, component id, byte offset.
+type FieldKey = (u128, ComponentTypeId, u32);
+
+/// A `HashMap` keyed by [`FieldKey`] with the fast hasher.
+type FieldMap = std::collections::HashMap<FieldKey, u64, FxBuildHasher>;
+
+/// What `read_field_impl`'s component-classification prefix resolved a
+/// component id to.
+///
+/// Every arm is a function of the component id alone — the runtime's
+/// `param_ids`/`field_ids` maps and its canonical ids are fixed at
+/// construction and never mutated — so a classification is stable for the
+/// runtime's whole lifetime and safe to memoize. Deliberately payload-free and
+/// one byte wide: it is read and written through a `Cell` on every field read,
+/// so its size is part of the hot path. `Param`/`Field` re-probe their map on
+/// a hit; those are the rare arms.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum ComponentClass {
+    SimTime,
+    TimeScale,
+    StepDt,
+    Param,
+    Field,
+    Transform,
+    Velocity,
+    RigidBody,
+    State,
+    Active,
+    /// None of the above: an unresolved reference.
+    Unresolved,
+}
+
 /// A runtime adapter that reads component fields from a `Scene`, applying
 /// in-interpretation writes via an overlay so later reads observe them.
 pub struct SceneRuntime<'a> {
     pub scene: &'a Scene,
-    pending: std::collections::HashMap<(u128, ComponentTypeId, u32), u64>,
+    pending: FieldMap,
     /// Writes committed at the last system barrier. Committed reads use this
     /// (plus the scene), so every entity of a system sees one start-of-system
     /// snapshot while later systems see earlier systems' writes.
-    committed: std::collections::HashMap<(u128, ComponentTypeId, u32), u64>,
+    committed: FieldMap,
+    /// Distinct component ids present in `committed`, sorted.
+    ///
+    /// The component is part of the map key, so a read whose component is
+    /// absent cannot hit and can skip the hash-and-probe entirely. On the
+    /// nbody kernel every cross-body read is a `state` slot while `committed`
+    /// holds only the previous step's `velocity` writes, so this removes tens
+    /// of thousands of pointless probes per step. Recomputed in
+    /// `commit_barrier`, the only place `committed` grows.
+    committed_components: Vec<ComponentTypeId>,
     /// A **dense** per-field overlay of cell values written so far this step,
     /// materialized lazily from the `Field` on the first grid write. Grid
     /// read-after-write therefore costs O(1), not a tree lookup per cell
@@ -261,6 +376,27 @@ pub struct SceneRuntime<'a> {
     param_ids: std::collections::BTreeMap<ComponentTypeId, f64>,
     /// Canonical component ids, resolved once (hot-path fast access).
     ids: CanonicalIds,
+    /// One-entry memo for `classify`, split into an id and a tag so a hit costs
+    /// one 16-byte compare and one byte load.
+    ///
+    /// A step issues tens of thousands of field reads across a handful of
+    /// component types (nbody: 33k reads over ~7), so the classification prefix
+    /// — three canonical-id compares plus the `param_ids`/`field_ids` probes —
+    /// is almost entirely repetition. Seeded with a correct entry (`sim_time`)
+    /// rather than a sentinel, so there is no "empty" state to test.
+    class_id: std::cell::Cell<ComponentTypeId>,
+    class_tag: std::cell::Cell<ComponentClass>,
+    /// Entity ids in ascending order, parallel to `entity_refs`.
+    ///
+    /// Every entity-scoped field read resolves its body through this instead of
+    /// `Scene::entities`. That `BTreeMap` stores whole `Entity` values inline,
+    /// so a node spans hundreds of bytes and each level is its own cache line;
+    /// a binary search over a packed `u128` key array stays inside a couple of
+    /// lines. Measured on the nbody kernel: ~9 ns -> ~2 ns per lookup, about a
+    /// fifth of a step. `BTreeMap` iteration is already ordered by `EntityId`,
+    /// so collecting it yields the sorted arrays directly.
+    entity_ids: Vec<u128>,
+    entity_refs: Vec<&'a crate::scene::Entity>,
     /// RFC-0049: the step-start time scale and effective step length, served to
     /// the EIR as the `pwe.time.scale` / `pwe.time.step_dt` pseudo-components.
     /// They are fixed for the whole step (a `set_time_scale` applies next step),
@@ -282,18 +418,38 @@ impl<'a> SceneRuntime<'a> {
         for (name, v) in &scene.params {
             param_ids.insert(param_component_id(name), *v);
         }
+        let mut entity_ids: Vec<u128> = Vec::with_capacity(scene.entities.len());
+        let mut entity_refs: Vec<&crate::scene::Entity> = Vec::with_capacity(scene.entities.len());
+        for (id, e) in &scene.entities {
+            entity_ids.push(id.0);
+            entity_refs.push(e);
+        }
         Self {
             scene,
-            pending: std::collections::HashMap::new(),
-            committed: std::collections::HashMap::new(),
+            pending: FieldMap::default(),
+            committed: FieldMap::default(),
+            committed_components: Vec::new(),
             field_overlay: std::collections::BTreeMap::new(),
             field_ids,
             param_ids,
             ids: CanonicalIds::resolve(),
+            class_id: std::cell::Cell::new(sim_time_id()),
+            class_tag: std::cell::Cell::new(ComponentClass::SimTime),
+            entity_ids,
+            entity_refs,
             time_scale: 1.0,
             step_dt: 0.0,
             #[cfg(all(feature = "gpu", target_os = "macos"))]
             gpu: None,
+        }
+    }
+
+    /// Resolves an entity id to its body through the packed index.
+    #[inline]
+    fn entity(&self, id: u128) -> Option<&'a crate::scene::Entity> {
+        match self.entity_ids.binary_search(&id) {
+            Ok(i) => Some(self.entity_refs[i]),
+            Err(_) => None,
         }
     }
 
@@ -316,43 +472,229 @@ impl<'a> SceneRuntime<'a> {
     }
 }
 
-impl SceneRuntime<'_> {
+impl<'a> SceneRuntime<'a> {
+    /// A stale-handle error for a missing entity component.
+    ///
+    /// Outlined and cold on purpose: building the 16-byte `Error` inline in
+    /// each arm of the read path bloats the frame of a function the
+    /// interpreter calls tens of thousands of times per step, and that frame is
+    /// what the call actually costs.
+    #[cold]
+    #[inline(never)]
+    fn stale_component(detail: u32) -> pwe_api::Error {
+        pwe_api::Error {
+            status: pwe_api::Status::HandleStale,
+            detail,
+            byte_offset: 0,
+        }
+    }
+
+    /// Classifies a component id against the runtime's fixed tables, memoizing
+    /// the answer in `class_id`/`class_tag`.
+    #[inline]
+    fn classify(&self, component: ComponentTypeId) -> ComponentClass {
+        if self.class_id.get() == component {
+            return self.class_tag.get();
+        }
+        let tag = self.classify_uncached(component);
+        self.class_id.set(component);
+        self.class_tag.set(tag);
+        tag
+    }
+
+    /// The uncached classification. Probe order is the historical one and is
+    /// load-bearing: a component that is both a registered parameter and a
+    /// canonical entity component must resolve as the parameter.
+    fn classify_uncached(&self, component: ComponentTypeId) -> ComponentClass {
+        if component == self.ids.sim_time {
+            ComponentClass::SimTime
+        } else if component == self.ids.time_scale {
+            ComponentClass::TimeScale
+        } else if component == self.ids.step_dt {
+            ComponentClass::StepDt
+        } else if self.param_ids.contains_key(&component) {
+            ComponentClass::Param
+        } else if self.field_ids.contains_key(&component) {
+            ComponentClass::Field
+        } else if component == self.ids.transform {
+            ComponentClass::Transform
+        } else if component == self.ids.velocity {
+            ComponentClass::Velocity
+        } else if component == self.ids.rigid_body {
+            ComponentClass::RigidBody
+        } else if component == self.ids.state {
+            ComponentClass::State
+        } else if component == self.ids.active {
+            ComponentClass::Active
+        } else {
+            ComponentClass::Unresolved
+        }
+    }
+
+    /// Extracts an entity-scoped component's value, or `None` when the
+    /// component is absent from the entity.
+    ///
+    /// Shared by the call-free hot path of `read_field_impl` (where `None`
+    /// means "fall through to the cold half") and by that cold half (where it
+    /// becomes the stale-handle error). A body without an explicit `state`
+    /// reads as all-zeros rather than erroring, so `State` never yields `None`.
+    #[inline]
+    fn entity_component(
+        e: &crate::scene::Entity,
+        target: ComponentRef,
+        class: ComponentClass,
+    ) -> Option<u64> {
+        match class {
+            ComponentClass::Transform => e.transform.map(|t| match target.offset {
+                field::POS_X => t.position.x.to_bits(),
+                field::POS_Y => t.position.y.to_bits(),
+                field::POS_Z => t.position.z.to_bits(),
+                _ => 0,
+            }),
+            ComponentClass::Velocity => e.velocity.map(|v| match target.offset {
+                field::VEL_X => v.linear.x.to_bits(),
+                field::VEL_Y => v.linear.y.to_bits(),
+                field::VEL_Z => v.linear.z.to_bits(),
+                _ => 0,
+            }),
+            ComponentClass::RigidBody => e.rigid_body.map(|rb| match target.offset {
+                field::MASS => rb.mass.to_bits(),
+                field::IS_DYNAMIC => rb.is_dynamic as u64,
+                _ => 0,
+            }),
+            ComponentClass::State => {
+                let slot = (target.offset / field::STATE_SLOT_BYTES) as usize;
+                Some(
+                    e.state
+                        .as_ref()
+                        .and_then(|st| st.values.get(slot).copied())
+                        .map(f64::to_bits)
+                        .unwrap_or(0),
+                )
+            }
+            ComponentClass::Active => Some(e.active as u64),
+            _ => None,
+        }
+    }
+
+    /// The stale-handle detail code for an absent entity component.
+    #[inline]
+    fn stale_detail(class: ComponentClass) -> u32 {
+        match class {
+            ComponentClass::Transform => 2,
+            ComponentClass::Velocity => 3,
+            ComponentClass::RigidBody => 4,
+            _ => 1,
+        }
+    }
+
     /// Shared read logic; `use_pending` selects whether in-interpretation writes
     /// (the overlay) are honored. Cross-body reads (`nbody`, `@name`) use the
     /// committed snapshot so every body sees the same start-of-step state,
     /// preserving Newton's third law.
+    ///
+    /// The common shape — a cached classification plus an entity-scoped read —
+    /// is deliberately call-free. The interpreter invokes this tens of
+    /// thousands of times per step through a vtable, and a callee that calls
+    /// anything needs callee-saved registers, whose save/restore is a serial
+    /// chain on the critical path of every read. Anything else drops to
+    /// `read_field_cold`.
+    #[inline]
     fn read_field_impl(&self, target: ComponentRef, use_pending: bool) -> Result<u64> {
-        let key = (target.entity, target.component, target.offset);
         if use_pending && !self.pending.is_empty() {
-            if let Some(&v) = self.pending.get(&key) {
+            if let Some(&v) = self
+                .pending
+                .get(&(target.entity, target.component, target.offset))
+            {
                 return Ok(v);
             }
         }
-        if !self.committed.is_empty() {
-            if let Some(&v) = self.committed.get(&key) {
+        if !self.committed.is_empty()
+            && self
+                .committed_components
+                .binary_search(&target.component)
+                .is_ok()
+        {
+            if let Some(&v) = self
+                .committed
+                .get(&(target.entity, target.component, target.offset))
+            {
                 return Ok(v);
             }
+        }
+        if self.class_id.get() == target.component {
+            let class = self.class_tag.get();
+            if target.entity != 0
+                && matches!(
+                    class,
+                    ComponentClass::Transform
+                        | ComponentClass::Velocity
+                        | ComponentClass::RigidBody
+                        | ComponentClass::State
+                        | ComponentClass::Active
+                )
+            {
+                if let Some(e) = self.entity(target.entity) {
+                    if let Some(v) = Self::entity_component(e, target, class) {
+                        return Ok(v);
+                    }
+                }
+            }
+        }
+        self.read_field_cold(target, use_pending)
+    }
+
+    /// Everything `read_field_impl`'s call-free fast path does not cover: an
+    /// uncached classification, the world-level scalars, registered parameters,
+    /// grid cells, unresolved references, and the stale-handle errors.
+    #[inline(never)]
+    fn read_field_cold(&self, target: ComponentRef, _use_pending: bool) -> Result<u64> {
+        // One classification serves both halves of the read: the world-level
+        // arms (clock, time scale, parameters, grid fields) never reach the
+        // entity lookup, and the entity-scoped arms never reach them.
+        let class = self.classify(target.component);
+        if matches!(
+            class,
+            ComponentClass::Transform
+                | ComponentClass::Velocity
+                | ComponentClass::RigidBody
+                | ComponentClass::State
+                | ComponentClass::Active
+        ) {
+            if target.entity == 0 {
+                // A world-level component that is not a registered parameter,
+                // clock, or field: an unresolved reference (a bare name bound to
+                // a not-registered parameter component, or a bare `dt`/typo).
+                // These read 0.0 — the documented unresolved-reference
+                // convention. Entity ids are 1-based, so entity 0 is never a
+                // real body.
+                return Ok(0.0f64.to_bits());
+            }
+            let e = self
+                .entity(target.entity)
+                .ok_or_else(|| Self::stale_component(1))?;
+            return Self::entity_component(e, target, class)
+                .ok_or_else(|| Self::stale_component(Self::stale_detail(class)));
         }
         // The global simulation clock (`t`) does not belong to any entity.
-        if target.component == self.ids.sim_time {
+        if class == ComponentClass::SimTime {
             return Ok(self.scene.sim_time.to_bits());
         }
         // RFC-0049: the step's time scale and effective step length are served
         // like the clock — world-level scalars, not entity fields.
-        if target.component == self.ids.time_scale {
+        if class == ComponentClass::TimeScale {
             return Ok(self.time_scale.to_bits());
         }
-        if target.component == self.ids.step_dt {
+        if class == ComponentClass::StepDt {
             return Ok(self.step_dt.to_bits());
         }
-        // A model parameter: not tied to any entity. Checked first so a
-        // parameter read never falls through to the entity lookup.
-        if let Some(v) = self.param_ids.get(&target.component) {
-            return Ok(v.to_bits());
+        // A model parameter: not tied to any entity.
+        if class == ComponentClass::Param {
+            return Ok(self.param_ids[&target.component].to_bits());
         }
-        // A grid field cell: the linear index rides in the offset. Checked
-        // before the entity lookup — fields do not belong to any entity.
-        if let Some(f) = self.field_ids.get(&target.component) {
+        // A grid field cell: the linear index rides in the offset.
+        if class == ComponentClass::Field {
+            let f = &self.field_ids[&target.component];
             // Grid-cell access: the linear `[k][j][i]` index rides in the
             // offset (the interpreter folds `(i, j + k·height)` into it).
             let idx = (target.offset / field::STATE_SLOT_BYTES) as usize;
@@ -363,76 +705,15 @@ impl SceneRuntime<'_> {
                     byte_offset: 0,
                 });
             }
-            Ok(self
+            return Ok(self
                 .field_overlay
                 .get(&target.component)
                 .map(|c| c[idx])
                 .unwrap_or_else(|| f.value_linear(idx))
-                .to_bits())
-        } else if target.entity == 0 {
-            // A world-level component that is not a registered parameter, clock,
-            // or field: an unresolved reference (a bare name bound to a
-            // not-registered parameter component, or a bare `dt`/typo). These
-            // read 0.0 — the documented unresolved-reference convention. Entity
-            // ids are 1-based, so entity 0 is never a real body.
-            Ok(0.0f64.to_bits())
-        } else {
-            let e = self
-                .scene
-                .get(pwe_api::EntityId(target.entity))
-                .ok_or(pwe_api::Error {
-                    status: pwe_api::Status::HandleStale,
-                    detail: 1,
-                    byte_offset: 0,
-                })?;
-            if target.component == self.ids.transform {
-                let t = e.transform.ok_or(pwe_api::Error {
-                    status: pwe_api::Status::HandleStale,
-                    detail: 2,
-                    byte_offset: 0,
-                })?;
-                Ok(match target.offset {
-                    field::POS_X => t.position.x.to_bits(),
-                    field::POS_Y => t.position.y.to_bits(),
-                    field::POS_Z => t.position.z.to_bits(),
-                    _ => 0,
-                })
-            } else if target.component == self.ids.velocity {
-                let v = e.velocity.ok_or(pwe_api::Error {
-                    status: pwe_api::Status::HandleStale,
-                    detail: 3,
-                    byte_offset: 0,
-                })?;
-                Ok(match target.offset {
-                    field::VEL_X => v.linear.x.to_bits(),
-                    field::VEL_Y => v.linear.y.to_bits(),
-                    field::VEL_Z => v.linear.z.to_bits(),
-                    _ => 0,
-                })
-            } else if target.component == self.ids.rigid_body {
-                let rb = e.rigid_body.ok_or(pwe_api::Error {
-                    status: pwe_api::Status::HandleStale,
-                    detail: 4,
-                    byte_offset: 0,
-                })?;
-                Ok(match target.offset {
-                    field::MASS => rb.mass.to_bits(),
-                    field::IS_DYNAMIC => rb.is_dynamic as u64,
-                    _ => 0,
-                })
-            } else if target.component == self.ids.state {
-                // A body without an explicit state reads as all-zeros (default).
-                let Some(st) = e.state.as_ref() else {
-                    return Ok(0);
-                };
-                let slot = (target.offset / field::STATE_SLOT_BYTES) as usize;
-                Ok(st.values.get(slot).copied().map(f64::to_bits).unwrap_or(0))
-            } else if target.component == self.ids.active {
-                Ok(e.active as u64)
-            } else {
-                Ok(0)
-            }
+                .to_bits());
         }
+        // An unresolved reference with no entity behind it.
+        Ok(0.0f64.to_bits())
     }
 }
 
@@ -446,6 +727,11 @@ impl EirRuntime for SceneRuntime<'_> {
     fn commit_barrier(&mut self) {
         let drained = std::mem::take(&mut self.pending);
         self.committed.extend(drained);
+        self.committed_components.clear();
+        self.committed_components
+            .extend(self.committed.keys().map(|(_, c, _)| *c));
+        self.committed_components.sort_unstable();
+        self.committed_components.dedup();
     }
     fn write_field(&mut self, target: ComponentRef, value: u64) {
         // Grid cells go to the dense per-field overlay (RFC-0037); the
@@ -967,11 +1253,7 @@ impl SceneRuntime<'_> {
             let pending = self.pending.get(&(id, active_id(), 0)).map(|v| *v != 0);
             let active = match pending {
                 Some(a) => a,
-                None => self
-                    .scene
-                    .get(pwe_api::EntityId(id))
-                    .map(|e| e.active)
-                    .unwrap_or(false),
+                None => self.entity(id).map(|e| e.active).unwrap_or(false),
             };
             if !active {
                 return id as f64;
@@ -1002,14 +1284,12 @@ impl SceneRuntime<'_> {
             value: 1.0f64.to_bits(),
         });
         let caller_state = self
-            .scene
-            .get(pwe_api::EntityId(caller))
+            .entity(caller)
             .and_then(|e| e.state.as_ref())
             .map(|s| s.values.clone())
             .unwrap_or_default();
         let slot_arity = self
-            .scene
-            .get(pwe_api::EntityId(slot_id))
+            .entity(slot_id)
             .and_then(|e| e.state.as_ref())
             .map(|s| s.values.len())
             .unwrap_or(0);
@@ -1049,14 +1329,11 @@ impl SceneRuntime<'_> {
     /// Position of a scene entity by id: its `Transform`, or `state[0..2]` for
     /// state-only bodies (the same convention the viewer uses).
     fn position_of(&self, entity: u128) -> Result<Vec3> {
-        let e = self
-            .scene
-            .get(pwe_api::EntityId(entity))
-            .ok_or(pwe_api::Error {
-                status: pwe_api::Status::HandleStale,
-                detail: 1,
-                byte_offset: 0,
-            })?;
+        let e = self.entity(entity).ok_or(pwe_api::Error {
+            status: pwe_api::Status::HandleStale,
+            detail: 1,
+            byte_offset: 0,
+        })?;
         Ok(self.effective_position(e, entity))
     }
     /// A body's position, preferring any position written earlier in this

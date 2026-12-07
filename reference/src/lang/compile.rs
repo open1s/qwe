@@ -3366,12 +3366,12 @@ fn check_call_arities(parsed: &ParsedProgram) -> Result<()> {
         match e {
             Expr::Call(name, args) => {
                 // Resolve exactly like lookup: qualified name first, then bare.
-                let resolved_proc =
-                    if !ns.is_empty() && arity.contains_key(&format!("{ns}.{name}")) {
-                        procs.contains(&format!("{ns}.{name}"))
-                    } else {
-                        procs.contains(*name)
-                    };
+                let resolved_proc = if !ns.is_empty() && arity.contains_key(&format!("{ns}.{name}"))
+                {
+                    procs.contains(&format!("{ns}.{name}"))
+                } else {
+                    procs.contains(*name)
+                };
                 if resolved_proc {
                     return Err(error_at(
                         Status::Invalid,
@@ -3472,7 +3472,9 @@ fn check_call_arities(parsed: &ParsedProgram) -> Result<()> {
                         check(e, arity, procs, ns)?;
                     }
                 }
-                LetStmt::Repeat(_, b) | LetStmt::For(_, _, _, b) => check_lets(b, arity, procs, ns)?,
+                LetStmt::Repeat(_, b) | LetStmt::For(_, _, _, b) => {
+                    check_lets(b, arity, procs, ns)?
+                }
                 LetStmt::Break(c) | LetStmt::Continue(c) => {
                     if let Some(e) = c {
                         check(e, arity, procs, ns)?;
@@ -3651,7 +3653,7 @@ fn expand_procedure_call(
     array_lens: &std::collections::BTreeMap<String, usize>,
     stack: &mut Vec<String>,
 ) -> Result<Vec<UpdateStmt>> {
-    if stack.iter().any(|k| *k == proc_decl.name) {
+    if stack.contains(&proc_decl.name) {
         return Err(error_at(
             Status::Invalid,
             59,

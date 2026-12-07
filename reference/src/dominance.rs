@@ -158,6 +158,15 @@ fn verify_dominance_impl(
             *d = all;
         }
     }
+    // Predecessor lists, built once: the dataflow below intersects the
+    // dominators of a block's predecessors, and rescanning every successor list
+    // per block per iteration is quadratic in the block count.
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (p, s) in cfg.succ.iter().enumerate() {
+        for &to in s {
+            preds[to].push(p);
+        }
+    }
     let mut changed = true;
     while changed {
         changed = false;
@@ -167,11 +176,9 @@ fn verify_dominance_impl(
             }
             let mut pred_dom = all;
             let mut any_pred = false;
-            for (p, s) in cfg.succ.iter().enumerate() {
-                if s.contains(&i) {
-                    pred_dom &= dom[p];
-                    any_pred = true;
-                }
+            for &p in &preds[i] {
+                pred_dom &= dom[p];
+                any_pred = true;
             }
             if !any_pred {
                 continue; // unreachable block; leave as is
@@ -184,25 +191,40 @@ fn verify_dominance_impl(
         }
     }
 
-    // Map each instruction position to its enclosing block index.
-    let mut block_of = vec![0usize; instructions.len()];
-    for (bi, b) in cfg.blocks.iter().enumerate() {
-        block_of[b.start..b.end].fill(bi);
+    // Map each instruction position to its enclosing block index. A
+    // single-block function — the common straight-line case, and every
+    // unrolled field/n-body kernel — needs no map at all: every definition and
+    // use lives in block 0, so the dominance test collapses to program order.
+    let multi = cfg.blocks.len() > 1;
+    let mut block_of: Vec<u32> = Vec::new();
+    if multi {
+        block_of = vec![0u32; instructions.len()];
+        for (bi, b) in cfg.blocks.iter().enumerate() {
+            block_of[b.start..b.end].fill(bi as u32);
+        }
     }
 
     // Reject multiple definitions of one value, and index the defining
-    // position of every SSA value once. `def_of` then answers in O(log n)
-    // instead of rescanning the whole stream per operand — the difference
-    // between linear and quadratic on large unrolled systems (3D field sweeps).
-    let mut result_ids: BTreeMap<u32, usize> = BTreeMap::new();
+    // position of every SSA value once. Register ids are dense and small, so a
+    // flat table (`id -> position + 1`, `0` = undefined) answers in O(1) with a
+    // single allocation; the `BTreeMap` this replaces cost one node allocation
+    // per definition, which dominated compile time on large unrolled systems
+    // (3D field sweeps, n-body kernels). An id past the table is undefined.
+    let mut cap = argument_count as usize + 1;
+    for ins in instructions {
+        cap = cap.max(ins.result_id as usize + 1);
+    }
+    let mut def_pos: Vec<u32> = vec![0u32; cap];
     for (pos, ins) in instructions.iter().enumerate() {
-        if ins.result_id != 0 && result_ids.insert(ins.result_id, pos).is_some() {
-            return Err(error(Status::EirInvalid, 46, pos));
+        let rid = ins.result_id as usize;
+        if rid != 0 {
+            if def_pos[rid] != 0 {
+                return Err(error(Status::EirInvalid, 46, pos));
+            }
+            // Instruction counts are wire-encoded as u32, so `pos + 1` fits.
+            def_pos[rid] = pos as u32 + 1;
         }
     }
-    let def_of = |id: u32| -> Option<(usize, usize)> {
-        result_ids.get(&id).map(|&pos| (block_of[pos], pos))
-    };
 
     for (bi, b) in cfg.blocks.iter().enumerate() {
         for (idx, ins) in instructions[b.start..b.end].iter().enumerate() {
@@ -226,15 +248,26 @@ fn verify_dominance_impl(
                 if is_target {
                     continue;
                 }
-                let (def_block, def_pos) =
-                    def_of(operand).ok_or(error(Status::EirInvalid, 47, pos))?;
-                if def_block == bi {
-                    if def_pos >= pos {
+                let slot = def_pos.get(operand as usize).copied().unwrap_or(0);
+                if slot == 0 {
+                    return Err(error(Status::EirInvalid, 47, pos));
+                }
+                let def_at = slot as usize - 1;
+                if !multi {
+                    // One block: the definition must simply precede the use.
+                    if def_at >= pos {
                         return Err(error(Status::EirInvalid, 48, pos));
                     }
-                } else if dom[bi] & (1u64 << def_block) == 0 {
-                    // def block does not dominate the use block.
-                    return Err(error(Status::EirInvalid, 49, pos));
+                } else {
+                    let def_block = block_of[def_at] as usize;
+                    if def_block == bi {
+                        if def_at >= pos {
+                            return Err(error(Status::EirInvalid, 48, pos));
+                        }
+                    } else if dom[bi] & (1u64 << def_block) == 0 {
+                        // def block does not dominate the use block.
+                        return Err(error(Status::EirInvalid, 49, pos));
+                    }
                 }
             }
         }

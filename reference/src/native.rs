@@ -1007,7 +1007,7 @@ mod tests {
         };
         let mut rt_a = SceneRuntime::new(&scene_a);
         let interp = module
-            .execute_with_index(&mut rt_a, &mut env_a, &index)
+            .execute_with_index(&mut rt_a, &mut env_a, &index, &mut Default::default())
             .unwrap();
 
         let scene_b = rt.scene.clone();

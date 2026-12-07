@@ -81,6 +81,9 @@ pub struct LangRuntime {
     gpu: Option<crate::gpu::Gpu>,
     /// Use the opt-in threaded-dispatch interpreter (else the jump table).
     threaded: bool,
+    /// Register files recycled across steps, so a steady-state step neither
+    /// allocates nor zeroes a call frame.
+    frames: crate::eir::FramePool,
 }
 
 impl LangRuntime {
@@ -338,6 +341,7 @@ impl LangRuntime {
             #[cfg(all(feature = "gpu", target_os = "macos"))]
             gpu: None,
             threaded: false,
+            frames: crate::eir::FramePool::default(),
             conserved: compiled
                 .parsed
                 .systems
@@ -725,8 +729,12 @@ impl LangRuntime {
             self.optimized
                 .execute_threaded_with_index(&mut rt, &mut self.env, &self.call_index)?
         } else {
-            self.optimized
-                .execute_with_index(&mut rt, &mut self.env, &self.call_index)?
+            self.optimized.execute_with_index(
+                &mut rt,
+                &mut self.env,
+                &self.call_index,
+                &mut self.frames,
+            )?
         };
         self.check_invariants(&writes)?;
         self.check_gillespie_budget(&writes)?;
@@ -803,8 +811,12 @@ impl LangRuntime {
             self.optimized
                 .execute_threaded_with_index(&mut rt_a, &mut env_a, &self.call_index)?
         } else {
-            self.optimized
-                .execute_with_index(&mut rt_a, &mut env_a, &self.call_index)?
+            self.optimized.execute_with_index(
+                &mut rt_a,
+                &mut env_a,
+                &self.call_index,
+                &mut self.frames,
+            )?
         };
 
         let mut env_b = base.clone();

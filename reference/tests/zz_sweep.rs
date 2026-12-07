@@ -138,7 +138,12 @@ fn sweep_every_std_function_call() {
         if funcs.is_empty() {
             continue;
         }
-        let modname = rel.trim_end_matches(".pwe").rsplit('/').next().unwrap().to_string();
+        let modname = rel
+            .trim_end_matches(".pwe")
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .to_string();
         let chunks: Vec<&[(String, usize)]> = funcs.chunks(16).collect();
         for round in 0..2 {
             let mut src = String::new();
@@ -176,7 +181,7 @@ fn sweep_every_std_function_call() {
                                 .get(pwe_api::EntityId(ei as u128 + 1))
                                 .and_then(|e| e.state.as_ref());
                             for (si, v) in st
-                                .map(|s| s.values.iter().copied().collect::<Vec<_>>())
+                                .map(|s| s.values.to_vec())
                                 .unwrap_or_default()
                                 .iter()
                                 .enumerate()
